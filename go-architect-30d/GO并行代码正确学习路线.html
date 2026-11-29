@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Go 并发学习路线 · 从编程层到架构师</title>
+<style>
+  :root{
+    --bg:#0f1420; --panel:#161d2b; --card:#1b2434; --line:#28344a;
+    --text:#e6ecf5; --muted:#9aa8bd; --accent:#38bdf8; --accent2:#34d399;
+    --warn:#fbbf24; --pink:#f472b6; --violet:#a78bfa;
+    --code-bg:#0b1018;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:linear-gradient(160deg,#0c111b,#0f1420);color:var(--text);line-height:1.7;}
+  .wrap{max-width:1080px;margin:0 auto;padding:40px 22px 80px;}
+  header.hero{padding:38px 34px;border-radius:18px;
+    background:radial-gradient(120% 140% at 0% 0%,#1c3a52 0%,#162032 45%,#131a28 100%);
+    border:1px solid var(--line);box-shadow:0 18px 50px rgba(0,0,0,.35);}
+  .kicker{font-size:13px;letter-spacing:3px;color:var(--accent);font-weight:700;text-transform:uppercase;}
+  h1{font-size:30px;margin:10px 0 8px;}
+  .lead{color:var(--muted);font-size:15px;margin:0;max-width:760px;}
+  .pathline{margin-top:18px;font-size:14px;color:var(--text);}
+  .pathline b{color:var(--accent2);}
+  .tag{display:inline-block;font-size:12px;padding:2px 9px;border-radius:20px;
+    background:rgba(56,189,248,.12);color:var(--accent);border:1px solid rgba(56,189,248,.3);margin-left:6px;}
+
+  section.step{margin-top:34px;border-radius:16px;background:var(--panel);
+    border:1px solid var(--line);overflow:hidden;}
+  .step-head{display:flex;align-items:center;gap:16px;padding:20px 26px;
+    background:linear-gradient(90deg,rgba(56,189,248,.08),transparent);border-bottom:1px solid var(--line);}
+  .badge{flex:none;width:54px;height:54px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+    font-size:22px;font-weight:800;color:#0c111b;}
+  .b2{background:var(--accent)} .b3{background:var(--accent2)} .b4{background:var(--violet)}
+  .step-head h2{margin:0;font-size:21px;}
+  .step-head p{margin:3px 0 0;color:var(--muted);font-size:13.5px;}
+  .step-body{padding:10px 26px 26px;}
+
+  .card{margin-top:18px;padding:18px 20px;border-radius:12px;background:var(--card);
+    border:1px solid var(--line);border-left:4px solid var(--accent);}
+  .card.g{border-left-color:var(--accent2)} .card.v{border-left-color:var(--violet)}
+  .card.w{border-left-color:var(--warn)} .card.p{border-left-color:var(--pink)}
+  .card h3{margin:0 0 8px;font-size:16.5px;display:flex;align-items:center;gap:8px;}
+  .num{font-size:12px;color:var(--muted);font-weight:600;}
+  .card ul{margin:8px 0 0;padding-left:20px;} .card li{margin:5px 0;}
+  .accept{margin-top:12px;font-size:13px;color:var(--accent2);background:rgba(52,211,153,.08);
+    padding:9px 13px;border-radius:8px;border:1px dashed rgba(52,211,153,.35);}
+  .accept b{color:var(--accent2);}
+  code.inline{font-family:"SFMono-Regular",Consolas,monospace;background:var(--code-bg);
+    color:#7dd3fc;padding:1px 6px;border-radius:5px;font-size:13px;}
+  pre{margin:10px 0 0;background:var(--code-bg);border:1px solid var(--line);border-radius:9px;
+    padding:13px 15px;overflow:auto;font-family:"SFMono-Regular",Consolas,monospace;font-size:13px;color:#cbd5e1;}
+  pre .c{color:#64748b} pre .k{color:#f472b6} pre .s{color:#a5f3fc}
+
+  table{width:100%;border-collapse:collapse;margin-top:14px;font-size:14px;}
+  th,td{border:1px solid var(--line);padding:10px 13px;text-align:left;vertical-align:top;}
+  th{background:#101826;color:var(--accent);font-weight:600;}
+  td:first-child{white-space:nowrap;font-weight:600;color:var(--text);}
+
+  .callout{margin-top:18px;padding:14px 18px;border-radius:10px;font-size:14px;
+    background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.3);}
+  .callout b{color:var(--warn);}
+  footer{margin-top:40px;text-align:center;color:var(--muted);font-size:12.5px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="kicker">Go Concurrency · Expert Roadmap</div>
+    <h1>Go 并发进阶学习路线</h1>
+    <p class="lead">你已搞懂 <b>GMP 调度模型</b>（并行的底层引擎）。接下来的目标不是再读原理，而是把"并行"变成"能写对、能证明快、能扛住流量"的工程与架构能力。下面三段，是从会用走向专家架构师的完整路径。</p>
+    <div class="pathline">主线： <b>编程层（写对）</b> → <b>性能层（证明）</b> → <b>架构层（不崩）</b> <span class="tag">已懂 GMP</span></div>
+  </header>
+
+  <!-- 第二步 -->
+  <section class="step">
+    <div class="step-head">
+      <div class="badge b2">2</div>
+      <div>
+        <h2>安全地写并行代码 —— 编程层</h2>
+        <p>从"懂原理"到"会干活"。这一层练的是：写出在 GOMAXPROCS&gt;1 时能被 GMP 真正分到不同 P 上并行跑、且不死锁不泄漏的代码。</p>
+      </div>
+    </div>
+    <div class="step-body">
+      <div class="card">
+        <h3>① Context <span class="num">先学它 · 并行的总开关</span></h3>
+        <ul>
+          <li>超时、取消、链路传播全在这里；后端每个 goroutine 都必须挂 <code class="inline">ctx</code>，否则就是雪崩与泄漏的源头。</li>
+          <li>分清 <code class="inline">WithCancel / WithTimeout / WithDeadline / WithValue</code> 的用途。</li>
+        </ul>
+        <div class="accept"><b>验收：</b>能说清为什么 <code class="inline">ctx, cancel := context.WithTimeout(...)</code> 后必须 <code class="inline">defer cancel()</code>。</div>
+      </div>
+
+      <div class="card g">
+        <h3>② Channel + Select <span class="num">并行的通信总线</span></h3>
+        <ul>
+          <li>吃透操作语义表：<b>nil channel / 已关闭 channel / 正常 channel</b> 三种状态下读、写、关闭的行为。</li>
+          <li>铁律：<b>谁发送、谁关闭</b>；消费端用 <code class="inline">range</code> 接收；这是 90% 死锁与 panic 的来源。</li>
+        </ul>
+        <pre><span class="c">// 带超时与取消的并发请求</span>
+ctx, cancel := context.<span class="k">WithTimeout</span>(base, 3*time.Second)
+<span class="k">defer</span> cancel()
+select {
+<span class="k">case</span> &lt;-ctx.Done():  <span class="k">return</span> ctx.Err()
+<span class="k">case</span> r := &lt;-resultCh: _ = r
+}</pre>
+        <div class="accept"><b>验收：</b>手写一个能超时退出、不泄漏的生产者-消费者。</div>
+      </div>
+
+      <div class="card v">
+        <h3>③ sync 家族 <span class="num">共享内存的锁</span></h3>
+        <ul>
+          <li><code class="inline">Mutex / RWMutex / WaitGroup / Once / Pool</code>；简单计数用 <code class="inline">atomic</code>，读多写少用 <code class="inline">RWMutex</code>。</li>
+          <li>核心取舍：<b>能用 channel 传所有权，就别用锁共享内存</b>（这就是 CSP 思想）。</li>
+        </ul>
+      </div>
+
+      <div class="card w">
+        <h3>④ 并发模式 <span class="num">把上面三个组合成套路</span></h3>
+        <ul>
+          <li>五个反复手抄的模板：<b>Worker Pool、Pipeline、Fan-out/Fan-in、errgroup、singleflight</b>。</li>
+          <li>建议：每个模式<b>手写 5 遍</b>，形成肌肉记忆。</li>
+        </ul>
+        <pre><span class="c">// errgroup 替代 WaitGroup + errCh</span>
+g, ctx := errgroup.<span class="k">WithContext</span>(ctx)
+g.<span class="k">SetLimit</span>(8)              <span class="c">// 控制并发量，保护下游</span>
+g.<span class="k">Go</span>(func() error { <span class="k">return</span> queryUser(ctx) })
+g.<span class="k">Go</span>(func() error { <span class="k">return</span> queryOrder(ctx) })
+<span class="k">if</span> err := g.Wait(); err != nil { <span class="k">return</span> err }</pre>
+        <div class="accept"><b>验收：</b>把文档第14章的 GoScan 串行扫描器改造成 Worker Pool + context 优雅退出。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 第三步 -->
+  <section class="step">
+    <div class="step-head">
+      <div class="badge b3">3</div>
+      <div>
+        <h2>证明它真的快且不泄漏 —— 性能层</h2>
+        <p>"会用"和"专家/架构师"的分水岭，也是多数人卡在"中级"的天花板：没有工具证明，"我做了并发优化"就是空口白话。</p>
+      </div>
+    </div>
+    <div class="step-body">
+      <table>
+        <tr><th>能力</th><th>要掌握什么</th><th>为什么关键</th></tr>
+        <tr>
+          <td>数据竞争 Race</td>
+          <td>CI 里跑 <code class="inline">go test -race</code>；理解 happens-before</td>
+          <td>并行代码 99% 的诡异 bug 来自 race，才知道为什么 <code class="inline">n++</code> 不安全</td>
+        </tr>
+        <tr>
+          <td>goroutine 泄漏</td>
+          <td>四种典型泄漏（阻塞收发 / 忘 cancel / 无限起协程）+ <code class="inline">goleak</code></td>
+          <td>服务跑久了内存涨、协程数只增不减，几乎都是它</td>
+        </tr>
+        <tr>
+          <td>pprof + benchmark</td>
+          <td>CPU / heap / goroutine 三张火焰图；<code class="inline">benchstat</code> 对比优化前后</td>
+          <td>架构师硬功夫，用数据说话</td>
+        </tr>
+        <tr>
+          <td>GC 与逃逸</td>
+          <td><code class="inline">GOGC / GOMEMLIMIT</code>、逃逸分析</td>
+          <td>并行度高 → 分配压力大 → GC 抢 CPU，是高并发隐形瓶颈</td>
+        </tr>
+      </table>
+      <div class="accept" style="margin-top:16px"><b>验收：</b>用 pprof 证明"8 worker 比单协程快 3 倍"，并说出耗时分布在哪。</div>
+    </div>
+  </section>
+
+  <!-- 第四步 -->
+  <section class="step">
+    <div class="step-head">
+      <div class="badge b4">4</div>
+      <div>
+        <h2>把并发变成系统设计 —— 架构师视角</h2>
+        <p>这一层文档没有，是你要自己往上接的，也是面试里真正区分段位的地方。</p>
+      </div>
+    </div>
+    <div class="step-body">
+      <div class="card v">
+        <h3>背压与限流</h3>
+        <ul><li>队列满了怎么办（令牌桶 / <code class="inline">golang.org/x/time/rate</code>）；下游被打爆怎么熔断降级。</li></ul>
+      </div>
+      <div class="card">
+        <h3>扇出 / 聚合的正确姿势</h3>
+        <ul><li>一次请求 fan-out 到 50 个下游，部分失败如何聚合与降级，而不是整体失败。</li></ul>
+      </div>
+      <div class="card g">
+        <h3>无共享架构（核心哲学）</h3>
+        <ul><li>用分片（sharding）把锁竞争降到本地 —— <b>这正是 GMP work-stealing "分散到本地、避免抢全局" 思想在业务层的复刻</b>，同样体现在 Redis 分片、连接池、worker 隔离上。</li></ul>
+      </div>
+      <div class="card p">
+        <h3>可观测性</h3>
+        <ul><li>把 <code class="inline">runtime.NumGoroutine()</code>、调度 trace（<code class="inline">GODEBUG=schedtrace=1000</code>）接进监控大盘，让并发"看得见"。</li></ul>
+      </div>
+      <div class="callout">
+        <b>认知锚点：</b>你前面理解的 GMP "分散到 P 本地、避免抢全局锁"，到了架构层就是同一套哲学 —— <b>把竞争局部化、把共享最小化、把流量可控化</b>。理解了这一点，并发才真正从"技巧"升维成"设计"。
+      </div>
+    </div>
+  </section>
+
+  <!-- 行动清单 -->
+  <section class="step">
+    <div class="step-head">
+      <div class="badge b2">✓</div>
+      <div><h2>落地行动清单</h2><p>按顺序推进，每项都用"产出物"检验是否真会。</p></div>
+    </div>
+    <div class="step-body">
+      <table>
+        <tr><th>顺序</th><th>学什么</th><th>产出物（检验标准）</th></tr>
+        <tr><td>1</td><td>context + channel</td><td>手写一个带超时、能取消的批量 HTTP 请求</td></tr>
+        <tr><td>2</td><td>并发模式</td><td>把 GoScan 项目并发化（Worker Pool + 优雅退出）</td></tr>
+        <tr><td>3</td><td>泄漏 + race</td><td>跑 <code class="inline">go test -race</code> + goleak，协程数零增长</td></tr>
+        <tr><td>4</td><td>pprof</td><td>证明 8 worker 比单协程快 3 倍，说出瓶颈</td></tr>
+        <tr><td>5</td><td>架构层</td><td>设计一个带限流 + 熔断 + 背压的并发下载服务</td></tr>
+      </table>
+      <div class="accept" style="margin-top:18px"><b>一句话记忆：</b>GMP 让你懂了"并行为什么会发生"；接下来要练的是 —— 怎么<b>安全地写出来</b>（编程层）→ 怎么用工具<b>证明它真的快</b>（性能层）→ 怎么把它<b>变成不会崩的系统</b>（架构层）。</div>
+    </div>
+  </section>
+
+  <footer>Go 并发进阶路线 · 编程层 → 性能层 → 架构层</footer>
+</div>
+</body>
+</html>
