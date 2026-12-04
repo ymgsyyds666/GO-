@@ -55,6 +55,7 @@
 | [05-架构师之路.md](05-架构师之路.md) | 容量评估、高并发、稳定性、DDD-lite、选型与 Code Review | D27–D28 |
 | [06-实战项目.md](06-实战项目.md) | 三个递进项目：GoScan → 短链服务 → OCR+LLM 文档平台 | 贯穿全程 |
 | [index.html](index.html) | 可视化导航页 + 30 天打卡表（可直接用浏览器打开） | — |
+| [concurrency-patterns/](concurrency-patterns/index.html) | 并发 7 大模式专题：OOP 建模 → 架构设计 → 生产代码 → 填空练习 → 组合实战 → atomic/race/测试/pprof/反射 | D12 深化 |
 
 ---
 

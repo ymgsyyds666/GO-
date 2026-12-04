@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Go 并发 7 大模式 · 架构师训练营</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">GO CONCURRENCY PATTERNS · ARCHITECT TRACK</div>
+  <h1>Go 并发 7 大模式：从"会用原语"到"能设计系统"</h1>
+  <p>你已经学完了 GMP、channel、sync、context，它们是<b>零件</b>。这一套页面讲的是<b>用零件搭成的标准结构</b>：Worker Pool、Pipeline、Fan-out/Fan-in、First/Or-Done、Errgroup、Singleflight、Token Bucket。每个模式都按同样的四步来讲：<em>用对象建模讲清原理 → 按架构师的方式做设计 → 写出生产级代码 → 做业务填空题，直到能自己默写出来</em>。</p>
+  <div class="meta">
+    <span class="chip c">Go 1.25</span>
+    <span class="chip">golang.org/x/sync v0.16</span>
+    <span class="chip">golang.org/x/time v0.12</span>
+    <span class="chip t">全部答案代码可编译运行（code/ 目录）</span>
+  </div>
+</header>
+
+<h2 id="method"><span class="sn">00.1</span>怎么用这套教程</h2>
+<p class="lead">每一章都分成同样的 5 个部分。按顺序学，不要跳过填空题。</p>
+<table class="tbl">
+  <tr><th>环节</th><th>你要做什么</th><th>过关标准</th></tr>
+  <tr><td>① 对象建模</td><td>把模式拆成"对象 + 职责 + 状态 + 不变式 + 生命周期"</td><td>能画出类图，能说清<b>谁创建、谁关闭、谁取消</b></td></tr>
+  <tr><td>② 架构设计</td><td>按"设计 8 问"逐条做决策，写出 API</td><td>能解释每个参数（并发度、缓冲区大小、超时）为什么这么定</td></tr>
+  <tr><td>③ 代码实现</td><td>先看教学版，再看生产版，最后对比错误写法</td><td>能指出生产版比教学版多处理了哪些失败情况</td></tr>
+  <tr><td>④ 业务填空</td><td>不看讲解，直接填空，点"检查答案"</td><td>全对，并且能说出每个空<b>不这么写会出什么问题</b></td></tr>
+  <tr><td>⑤ 默写</td><td>点"重置"，第二天再填一遍；或者照着题目要求从空文件开始写</td><td>10 分钟内写出可运行、<code>go vet</code> 无报错的版本</td></tr>
+</table>
+<div class="note note--prac"><div class="h">动手方式</div>
+<p>每道题的代码块右上角都有"复制（含答案）"按钮，复制出来就是完整可运行的程序。本目录的 <code>code/</code> 文件夹里放着全部答案代码，可以这样运行：</p>
+<p><code>cd concurrency-patterns/code</code> → <code>go run ./p01/q1</code>。装好 gcc 之后可以用 <code>go run -race ./p01/q1</code> 打开竞态检测（Windows 上 <code>-race</code> 依赖 cgo）。</p>
+</div>
+
+<h2 id="oop"><span class="sn">00.2</span>总纲：用面向对象的眼光看并发模式</h2>
+<p class="lead">Go 没有 class，但并发模式天然是"对象"：它有内部状态、有对外接口、有生命周期，还有必须一直成立的规则。</p>
+
+<div class="note note--oop"><div class="h">核心观点</div>
+<p>一个并发模式 = <b>若干活动对象（goroutine）</b> + <b>它们之间的消息通道（channel）</b> + <b>资源所有权规则</b> + <b>生命周期状态机</b>。</p>
+<p>面向对象讲"封装、职责单一、依赖倒置"，在并发里分别对应：<b>channel 不暴露写端</b>（封装）、<b>每个 goroutine 只做一件事</b>（单一职责）、<b>依赖 <code>func(ctx, T) (R, error)</code> 而不是具体实现</b>（依赖倒置）。</p>
+</div>
+
+<h3>五个建模维度（每章都会用）</h3>
+<table class="tbl">
+  <tr><th>维度</th><th>要回答的问题</th><th>Go 里的落点</th></tr>
+  <tr><td>对象 / 角色</td><td>系统里有哪几类参与者？</td><td>Producer、Worker、Stage、Merger、Leader、Limiter……通常一个 struct 或一个 goroutine</td></tr>
+  <tr><td>职责</td><td>每个角色只负责什么？</td><td>方法签名。比如 Worker 只做 <code>handle(job)</code>，不负责关闭 results</td></tr>
+  <tr><td>状态</td><td>它持有什么可变数据？由谁保护？</td><td>由 channel 独占（交给一个 goroutine）或用 <code>sync.Mutex</code> / <code>atomic</code> 保护</td></tr>
+  <tr><td>不变式（Invariant）</td><td>什么规则必须一直成立？</td><td>"只有发送方能关 channel"、"tokens ≤ burst"、"results 一定在所有 worker 退出之后才关闭"</td></tr>
+  <tr><td>生命周期</td><td>怎么创建、运行、停止？谁来触发？</td><td><code>New → Start → Close/Shutdown → Wait</code>；用 ctx 取消，用 WaitGroup 等待</td></tr>
+</table>
+
+<h3>channel 所有权三条铁律</h3>
+<pre class="diagram">
+  ┌──────────── 拥有者（Owner） ───────────┐        ┌──── 使用者（Consumer） ────┐
+  │ 1. 创建 channel  make(chan T, n)        │        │ 1. 只拿到 &lt;-chan T          │
+  │ 2. 写入 channel  ch &lt;- v                │ ─────▶ │ 2. 只读  for v := range ch  │
+  │ 3. 关闭 channel  defer close(ch)        │        │ 3. 永远不 close            │
+  │ 4. 对外只暴露 &lt;-chan T（只读）           │        │ 4. 处理"已关闭"和"ctx 取消" │
+  └─────────────────────────────────────────┘        └─────────────────────────────┘
+  多个写方怎么办？ → 再加一个"协调者"：wg.Wait() 等所有写方退出后，由它统一 close。
+</pre>
+<p>后面 7 个模式里出现的"<code>close</code> 时机"问题，全部可以用这三条推出来。<b>记住一句话：创建它的人写它，写它的人关它。</b></p>
+
+<h2 id="eight"><span class="sn">00.3</span>架构师设计 8 问（每个模式都要逐条过）</h2>
+<p class="lead">新手写并发是"先 go 起来再说"。架构师在写代码之前，先把下面 8 个问题回答清楚。</p>
+<table class="tbl">
+  <tr><th>#</th><th>问题</th><th>典型决策</th></tr>
+  <tr><td>Q1 并发度</td><td>同时跑多少个？上限由谁决定？</td><td>CPU 密集型取 <code>runtime.GOMAXPROCS(0)</code>；IO 密集型看下游配额（DB 连接池大小、对方 QPS）</td></tr>
+  <tr><td>Q2 背压</td><td>生产比消费快时怎么办？</td><td>有界缓冲 + 阻塞（反压）/ 直接拒绝（返回 ErrBusy）/ 丢弃旧数据；<b>绝不用无界队列</b></td></tr>
+  <tr><td>Q3 所有权</td><td>每个 channel 谁创建、谁写、谁关？</td><td>按上面的三条铁律；有多个写方时由协调者关</td></tr>
+  <tr><td>Q4 取消</td><td>上游取消 / 超时 / 下游退出，怎么一路传下去？</td><td>每个可能阻塞的 <code>&lt;-</code> 和 <code>-&gt;</code> 都放进 <code>select { case &lt;-ctx.Done(): }</code></td></tr>
+  <tr><td>Q5 错误语义</td><td>一个失败了，整体怎么处理？</td><td>Fail-fast（errgroup）/ 全部跑完再汇总（<code>errors.Join</code>）/ 部分成功也接受</td></tr>
+  <tr><td>Q6 panic 隔离</td><td>一个任务 panic 会不会把整个进程打崩？</td><td>在 worker 边界 <code>recover</code>，把 panic 转成 error，并记录堆栈</td></tr>
+  <tr><td>Q7 顺序</td><td>输出顺序要不要和输入一致？</td><td>需要就带上 <code>index</code>，写进预先分配好的切片；不需要就直接 channel 输出</td></tr>
+  <tr><td>Q8 生命周期与可观测性</td><td>怎么优雅停机？怎么监控？</td><td>Close → 排空 → Wait；用 atomic 计数器记录在途数、成功数、失败数、排队时长</td></tr>
+</table>
+
+<h2 id="overview"><span class="sn">00.4</span>七大模式一览（在你的图上补充"架构视角"）</h2>
+<table class="tbl">
+  <tr><th>模式</th><th>核心思路</th><th>关键原语</th><th>对象模型</th><th>最关键的不变式</th><th>典型场景</th></tr>
+  <tr><td>Worker Pool</td><td>固定 N 个 worker 从任务通道取任务</td><td><code>chan</code> <code>WaitGroup</code></td><td>Pool 拥有 jobs/results，Worker 是无状态执行者</td><td>先 close(jobs) → wg.Wait() → 再 close(results)</td><td>后台任务、批量处理、HTTP 任务排队</td></tr>
+  <tr><td>Pipeline</td><td>数据分阶段流动，每段一个 goroutine</td><td><code>chan</code> <code>defer close</code></td><td>每个 Stage 是一个对象：<code>in &lt;-chan A → out &lt;-chan B</code></td><td>每段只关自己的输出；下游退出，上游也必须能退出</td><td>ETL、日志处理、多步骤数据加工</td></tr>
+  <tr><td>Fan-out/Fan-in</td><td>一份输入分给多个 worker，再合并结果</td><td><code>chan</code> <code>WaitGroup</code></td><td>Dispatcher + N 个 Worker + Merger</td><td>Merger 等所有输入都结束后才 close(out)</td><td>批量并行计算、多数据源聚合</td></tr>
+  <tr><td>First/Or-Done</td><td>多个并发任务谁先完成就用谁，其余取消</td><td><code>context.WithCancel</code> <code>select</code></td><td>Racer + 多个 Contender，共享一个可取消的 ctx</td><td>拿到第一个结果必须 cancel；结果 channel 要有足够缓冲</td><td>多镜像查询、对冲请求、超时竞速</td></tr>
+  <tr><td>Errgroup</td><td>并发执行一组任务，任一失败就取消整组</td><td><code>errgroup.WithContext</code></td><td>Group 是"带错误语义的 WaitGroup"</td><td>子任务必须检查 ctx.Done()；只保留第一个错误</td><td>批量 RPC、并行查询、需要错误传播的任务</td></tr>
+  <tr><td>Singleflight</td><td>同一时刻同一 key 只执行一次，其余共享结果</td><td><code>singleflight.Group.Do</code></td><td>Group 维护 key → call（Leader + Followers）</td><td>同一 key 同一时间最多一个在途调用</td><td>防缓存击穿、合并重复查询、热点 key</td></tr>
+  <tr><td>Token Bucket</td><td>按固定速率补充令牌，桶满不再增加</td><td><code>Mutex</code> <code>time.Now</code></td><td>Bucket 对象：rate、burst、tokens、last</td><td>0 ≤ tokens ≤ burst，补充按经过的时间懒计算</td><td>入口限流、保护下游、平滑流量</td></tr>
+</table>
+
+<h3>选型决策树</h3>
+<pre class="diagram">
+你要并发地做一批事
+│
+├─ 任务之间有先后加工步骤？ ───────────────▶ Pipeline（某一段慢 → 这一段做 Fan-out）
+│
+├─ 任务互相独立？
+│   ├─ 任务源源不断 / 常驻服务？ ──────────▶ Worker Pool（固定并发 + 有界队列）
+│   ├─ 一次性的一批，要汇总结果？
+│   │     ├─ 任一失败就整体失败？ ─────────▶ Errgroup（+ SetLimit 限制并发）
+│   │     └─ 部分失败也接受？ ─────────────▶ Fan-out/Fan-in + 收集 []error
+│   └─ 多个任务做的是<b>同一件事</b>，只要最快的那个？ ──▶ First / Or-Done
+│
+├─ 大量请求查<b>同一个 key</b>？ ───────────────▶ Singleflight（通常放在缓存未命中之后）
+│
+└─ 要控制<b>速率</b>（每秒多少个）而不是并发数？ ─▶ Token Bucket（rate.Limiter）
+                                                   注：并发数用信号量控制，QPS 用令牌桶控制，两者不同
+</pre>
+
+<div class="note note--arch"><div class="h">架构师提醒：并发数 ≠ 速率</div>
+<p><b>Worker Pool / SetLimit / 信号量</b>限制的是"<em>同时在跑</em>的数量"；<b>令牌桶</b>限制的是"<em>每秒开始</em>的数量"。下游写着"最多 100 个连接、最高 500 QPS"时，两个都要用。第 08 章的组合案例会专门讲。</p>
+</div>
+
+<h2 id="map"><span class="sn">00.5</span>课程地图</h2>
+<div class="grid3">
+  <a class="card" href="01-worker-pool.html"><div class="no">01</div><div class="tt">Worker Pool</div><div class="ds">对象：Pool / Worker / Job / Result。生命周期状态机、优雅关闭、panic 隔离、泛型实现。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="02-pipeline.html"><div class="no">02</div><div class="tt">Pipeline</div><div class="ds">Stage 作为对象，用泛型组合 stage，处理取消传播、出错退出、背压。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="03-fanout-fanin.html"><div class="no">03</div><div class="tt">Fan-out / Fan-in</div><div class="ds">Dispatcher / Merger 的写法，保持顺序的扇入，分片聚合。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="04-first-ordone.html"><div class="no">04</div><div class="tt">First / Or-Done</div><div class="ds">竞速、对冲请求（Hedged Request）、orDone 包装、防 goroutine 泄漏。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="05-errgroup.html"><div class="no">05</div><div class="tt">Errgroup</div><div class="ds">读懂 errgroup 源码，手写 mini 版，用 SetLimit 并发限制，收集部分结果。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="06-singleflight.html"><div class="no">06</div><div class="tt">Singleflight</div><div class="ds">Leader/Follower 模型，手写实现，DoChan + 超时，防缓存击穿的完整方案。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="07-token-bucket.html"><div class="no">07</div><div class="tt">Token Bucket</div><div class="ds">懒补充算法，手写 Allow/Wait，rate.Limiter，按用户限流的 Limiter 管理器。</div><div class="st">3 道业务填空</div></a>
+  <a class="card" href="08-composition.html"><div class="no">08</div><div class="tt">组合实战</div><div class="ds">商品详情聚合、批量导入 ETL、缓存服务、爬虫、对账系统：真实场景中多个模式组合使用。</div><div class="st">4 道综合填空</div></a>
+  <a class="card" href="09-advanced.html"><div class="no">09</div><div class="tt">进阶工具箱</div><div class="ds">atomic 与内存模型、-race、并发测试（synctest）、pprof 性能工程、反射。</div><div class="st">每节 1 道小题</div></a>
+</div>
+
+<h2 id="prereq"><span class="sn">00.6</span>开始前确认：你需要已经掌握的 6 个点</h2>
+<ul>
+  <li>向已关闭的 channel <b>发送会 panic</b>，从已关闭的 channel <b>接收会立即返回零值</b>（<code>v, ok := &lt;-ch</code> 中 ok=false）。</li>
+  <li>向 <b>nil channel</b> 发送或接收会永久阻塞，这一点在 <code>select</code> 里可以用来"禁用某个分支"。</li>
+  <li><code>wg.Add</code> 必须在 <code>go</code> 语句<b>之前</b>调用。Go 1.25 新增了 <code>wg.Go(func(){...})</code>，它会自动 Add/Done。</li>
+  <li>Go 1.22 起 <code>for i := range n</code> 的循环变量每次迭代都是新的，不需要再写 <code>i := i</code>。</li>
+  <li><code>ctx, cancel := context.WithXxx(...)</code> 之后，一定要 <code>defer cancel()</code>。</li>
+  <li><code>sync.Mutex</code> 不能复制（含有 Mutex 的 struct 要用指针传递），<code>go vet</code> 会检查这一点。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>01 Worker Pool 工作池 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">PATTERN 01 · WORKER POOL</div>
+  <h1>Worker Pool：用固定数量的工人处理无限的任务</h1>
+  <p>固定 N 个 worker 从任务通道取任务，结果写回结果通道。它解决的根本问题是：<b>任务数量不受你控制，但资源（CPU、连接、内存）有上限</b>。为每个任务开一个 goroutine，在任务量暴涨时会把下游打垮；Worker Pool 把"任务数量"和"并发数量"分开了。</p>
+  <div class="meta"><span class="chip c">chan</span><span class="chip c">sync.WaitGroup</span><span class="chip">后台任务 · 批量处理 · HTTP 任务排队</span></div>
+</header>
+
+<h2 id="model"><span class="sn">1.1</span>对象建模：Worker Pool 里有哪些对象</h2>
+<p class="lead">把 Worker Pool 想成一个<b>工厂车间</b>：车间主任（Pool）管着一条传送带（jobs）、一排工人（worker）和一个出货口（results）。</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">Pool<small>车间：拥有所有资源</small></div>
+  <div><span class="lb">STATE</span><br>- jobs&nbsp;&nbsp;&nbsp;&nbsp;chan Job&nbsp;&nbsp;&nbsp;&nbsp;<i>// 传送带，Pool 拥有写端</i><br>- results chan Result <i>// 出货口，Pool 拥有关闭权</i><br>- wg&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;sync.WaitGroup <i>// 工人名册</i><br>- closed&nbsp;&nbsp;bool + mu&nbsp;&nbsp;&nbsp;&nbsp;<i>// 是否停止接单</i></div>
+  <div><span class="lb">BEHAVIOR</span><br>+ Submit(ctx, Job) error<br>+ Results() &lt;-chan Result<br>+ Shutdown(ctx) error</div>
+  <div class="inv">不变式：① jobs 只被关闭一次 ② results 在所有 worker 退出后才关闭 ③ 关闭后 Submit 返回 ErrClosed 而不是 panic</div>
+</div>
+<div class="uml">
+  <div class="nm">Worker<small>工人：无状态执行者</small></div>
+  <div><span class="lb">DEPENDS ON</span><br>- jobs&nbsp;&nbsp;&nbsp;&nbsp;&lt;-chan Job&nbsp;&nbsp;&nbsp;&nbsp;<i>// 只读</i><br>- results chan&lt;- Result <i>// 只写</i><br>- handler func(ctx, Job) (Result, error)</div>
+  <div><span class="lb">BEHAVIOR</span><br>loop: for j := range jobs { results &lt;- handle(j) }<br>exit: jobs 被关闭且排空 → wg.Done()</div>
+  <div class="inv">不变式：Worker 从不关闭任何 channel；一个任务 panic 不能让 Worker 死掉</div>
+</div>
+</div>
+
+<div class="note note--oop"><div class="h">面向对象视角</div>
+<p><b>封装</b>：调用方拿不到 <code>jobs</code> 的写端，只能通过 <code>Submit</code> 提交任务，所以 Pool 能在 Submit 里统一做"关闭检查、背压、计数"。这和面向对象里"字段私有、通过方法修改"是一回事。</p>
+<p><b>单一职责</b>：Worker 只负责"取任务 → 执行 → 交结果"；关闭 channel、统计数据、优雅停机都是 Pool 的职责。</p>
+<p><b>依赖倒置</b>：Pool 不关心任务具体是什么，它只依赖 <code>Handler func(ctx, T) error</code> 这个抽象。用泛型实现后，同一个 Pool 可以处理发邮件、转码、对账等不同任务。</p>
+</div>
+
+<h3>生命周期状态机</h3>
+<pre class="diagram">
+          New()                      Shutdown()                    所有 worker 退出
+  ┌──────────────┐  启动 N 个 worker  ┌───────────┐ close(jobs) ┌───────────┐ wg.Wait() ┌────────┐
+  │   Created    │ ────────────────▶ │  Running  │ ──────────▶ │ Draining  │ ────────▶ │ Closed │
+  └──────────────┘                   └───────────┘             └───────────┘           └────────┘
+                                      Submit 正常                Submit → ErrClosed     close(results)
+                                      worker 取任务               worker 处理剩余任务     Results 循环结束
+                                                                 超时 → cancel(ctx) 强制停止
+</pre>
+
+<h3>数据流</h3>
+<pre class="diagram">
+  Producer ──Submit──▶ [ jobs: 有界缓冲 cap=Q ] ──▶ worker-1 ─┐
+                       （满了就阻塞 = 背压）      ──▶ worker-2 ─┼──▶ [ results ] ──▶ Consumer
+                                                ──▶ worker-N ─┘
+                                                     ▲
+                                        wg 计数 N，最后一个退出时 → close(results)
+</pre>
+
+<h2 id="design"><span class="sn">1.2</span>架构设计：按 8 问做决策</h2>
+<table class="tbl">
+  <tr><th>问题</th><th>Worker Pool 的决策</th><th>原因</th></tr>
+  <tr><td>Q1 并发度 N</td><td>CPU 密集型：<code>runtime.GOMAXPROCS(0)</code>；IO 密集型：取下游配额，比如 DB 连接池 20 → N≤20</td><td>N 超过下游容量没有意义，只会让请求在下游排队、超时</td></tr>
+  <tr><td>Q2 背压</td><td>jobs 有界（通常 N~4N）。提供两种提交方式：<code>Submit</code> 阻塞等待（可被 ctx 取消），<code>TrySubmit</code> 满了立刻返回 <code>ErrQueueFull</code></td><td>HTTP 场景用 TrySubmit，满了返回 429/503，把压力推回调用方，而不是在内存里无限堆积</td></tr>
+  <tr><td>Q3 所有权</td><td>Pool 创建并关闭 jobs；<b>results 由"wg.Wait 协调者"关闭</b></td><td>results 有 N 个写方，任何一个 worker 都不能自己去关</td></tr>
+  <tr><td>Q4 取消</td><td>Pool 内部持有一个 ctx，Shutdown 超时后 cancel，handler 收到 ctx 取消后尽快返回</td><td>保证优雅停机有时间上限，比如 K8s 默认给 30s</td></tr>
+  <tr><td>Q5 错误</td><td>单个任务出错不影响其他任务，计数并回调/记日志</td><td>Worker Pool 一般是"常驻服务"，不适合 fail-fast（fail-fast 用 errgroup）</td></tr>
+  <tr><td>Q6 panic</td><td>每个任务用 <code>defer recover()</code> 包住</td><td>goroutine 里没被 recover 的 panic 会<b>直接让整个进程退出</b></td></tr>
+  <tr><td>Q7 顺序</td><td>默认不保证顺序；需要顺序时任务带 index，写入预分配的切片</td><td>不同 worker 完成时间不同</td></tr>
+  <tr><td>Q8 可观测</td><td>atomic 计数：submitted / done / failed / panicked，加上队列长度 <code>len(jobs)</code></td><td>队列长度持续增长说明消费能力不够，需要扩容或限流</td></tr>
+</table>
+
+<div class="note note--arch"><div class="h">两种 Worker Pool 形态（先分清楚）</div>
+<p><b>A. 批处理型</b>（一次性的一批）：函数内部创建 jobs/results，跑完就结束。例如"把这 1 万个订单都发一遍通知"。重点是 close 的顺序。</p>
+<p><b>B. 常驻服务型</b>（进程整个生命周期都在）：作为 struct 长期存在，对外提供 Submit / Shutdown。例如"后台异步任务队列"。重点是并发安全的 Submit、背压、panic 隔离和优雅停机。</p>
+</div>
+
+<h2 id="code"><span class="sn">1.3</span>代码实现：从教学版到生产版</h2>
+
+<h3>① 教学版（批处理型）——先把 close 的顺序记牢</h3>
+<script type="text/x-go" data-title="p01/demo/main.go" data-file="p01/demo/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Job struct{ ID int }
+
+type Result struct {
+	JobID int
+	Out   string
+}
+
+// worker 只能读 jobs、只能写 results（用 channel 方向在编译期约束职责）
+func worker(id int, jobs <-chan Job, results chan<- Result, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for j := range jobs { // jobs 关闭且排空后循环结束
+		time.Sleep(10 * time.Millisecond)
+		results <- Result{JobID: j.ID, Out: fmt.Sprintf("worker-%d 完成 job-%d", id, j.ID)}
+	}
+}
+
+func main() {
+	jobs := make(chan Job, 10)
+	results := make(chan Result, 10)
+	var wg sync.WaitGroup
+
+	for i := 1; i <= 3; i++ {
+		wg.Add(1) // 💡 Add 必须在 go 之前
+		go worker(i, jobs, results, &wg)
+	}
+
+	// 生产者：jobs 的唯一写方，所以由它关闭
+	go func() {
+		for i := 1; i <= 9; i++ {
+			jobs <- Job{ID: i}
+		}
+		close(jobs) // 第 1 步
+	}()
+
+	// 协调者：results 有 3 个写方，等它们全部退出后才能关闭
+	go func() {
+		wg.Wait()      // 第 2 步
+		close(results) // 第 3 步
+	}()
+
+	for r := range results { // 主 goroutine 当消费者
+		fmt.Println(r.Out)
+	}
+}
+</script>
+
+<div class="note note--why"><div class="h">为什么"协调者"必须是单独的 goroutine</div>
+<p>如果在 main 里先 <code>wg.Wait()</code> 再 <code>range results</code>：当 results 缓冲区满了，worker 会阻塞在 <code>results &lt;- ...</code>，于是 <code>wg.Wait()</code> 永远等不到，main 也就永远走不到消费结果那一步——<b>死锁</b>。所以"等待 + 关闭"和"消费"必须同时进行。</p>
+</div>
+
+<h3>② 三种经典错误写法</h3>
+<script type="text/x-go" data-kind="bad" data-title="错误 1：worker 自己关闭 results">
+for j := range jobs {
+	results <- handle(j)
+}
+close(results) // ⚠ 第一个退出的 worker 关了 results，其他 worker 再写 → panic: send on closed channel
+</script>
+<script type="text/x-go" data-kind="bad" data-title="错误 2：在 goroutine 里 wg.Add">
+for i := 0; i < n; i++ {
+	go func() {
+		wg.Add(1) // ⚠ 可能在 Add 之前 main 已经执行到 wg.Wait()，计数是 0，直接返回
+		defer wg.Done()
+		// ...
+	}()
+}
+wg.Wait()
+</script>
+<script type="text/x-go" data-kind="bad" data-title="错误 3：忘记 close(jobs)">
+for _, j := range all {
+	jobs <- j
+}
+// ⚠ 没有 close(jobs)：worker 的 for range 永远不会结束 → wg.Wait 永远阻塞
+//   → results 永远不关闭 → 消费者永远阻塞 → fatal error: all goroutines are asleep - deadlock!
+</script>
+<script type="text/x-go" data-kind="bad" data-title="错误 4（反模式）：每个任务开一个 goroutine">
+for _, req := range requests { // 10 万个请求
+	go callDownstream(req) // ⚠ 瞬间 10 万并发打到下游；内存里堆积 10 万个 goroutine 栈
+}
+</script>
+
+<h3>③ 生产版（常驻服务型）：泛型 Pool</h3>
+<p>下面这份代码是可以直接放进项目的骨架，包含：并发安全的提交、两种背压策略、panic 隔离、有超时上限的优雅停机、运行指标。</p>
+<script type="text/x-go" data-title="p01/pool/main.go —— 生产级 Worker Pool" data-file="p01/pool/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	ErrClosed    = errors.New("pool: closed")
+	ErrQueueFull = errors.New("pool: queue full")
+)
+
+// Handler 是 Pool 依赖的唯一抽象（依赖倒置）
+type Handler[T any] func(ctx context.Context, task T) error
+
+type Stats struct {
+	Submitted, Done, Failed, Panicked int64
+	Queued                            int
+}
+
+type Pool[T any] struct {
+	handler Handler[T]
+	tasks   chan T
+
+	ctx    context.Context // 生命周期 ctx：Shutdown 超时后取消
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu     sync.RWMutex // 保护 closed，以及"检查 closed + 发送"这两步的原子性
+	closed bool
+
+	submitted, done, failed, panicked atomic.Int64
+}
+
+func New[T any](workers, queueSize int, h Handler[T]) *Pool[T] {
+	if workers <= 0 || queueSize < 0 {
+		panic("pool: invalid size")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &Pool[T]{
+		handler: h,
+		tasks:   make(chan T, queueSize),
+		ctx:     ctx,
+		cancel:  cancel,
+	}
+	for i := 0; i < workers; i++ {
+		p.wg.Add(1)
+		go p.worker()
+	}
+	return p
+}
+
+func (p *Pool[T]) worker() {
+	defer p.wg.Done()
+	for task := range p.tasks {
+		p.run(task)
+	}
+}
+
+// run 把单个任务包起来：panic 只影响这一个任务，worker 继续工作
+func (p *Pool[T]) run(task T) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.panicked.Add(1)
+			log.Printf("pool: task panic: %v\n%s", r, debug.Stack())
+		}
+	}()
+	if err := p.handler(p.ctx, task); err != nil {
+		p.failed.Add(1)
+		log.Printf("pool: task failed: %v", err)
+		return
+	}
+	p.done.Add(1)
+}
+
+// Submit 阻塞提交：队列满时等待，直到有空位、ctx 取消或 Pool 关闭
+func (p *Pool[T]) Submit(ctx context.Context, task T) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return ErrClosed
+	}
+	select {
+	case p.tasks <- task:
+		p.submitted.Add(1)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TrySubmit 非阻塞提交：队列满了立即拒绝（适合 HTTP 入口，返回 429）
+func (p *Pool[T]) TrySubmit(task T) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return ErrClosed
+	}
+	select {
+	case p.tasks <- task:
+		p.submitted.Add(1)
+		return nil
+	default:
+		return ErrQueueFull
+	}
+}
+
+// Shutdown 优雅停机：停止接收 → 处理完队列里的任务 → 超时则强制取消
+func (p *Pool[T]) Shutdown(ctx context.Context) error {
+	p.mu.Lock() // 等待所有正在进行的 Submit 结束，之后不会再有发送
+	if p.closed {
+		p.mu.Unlock()
+		return ErrClosed
+	}
+	p.closed = true
+	close(p.tasks) // 此时已经没有任何发送方，关闭是安全的
+	p.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		p.cancel()
+		return nil
+	case <-ctx.Done():
+		p.cancel() // 通知还在执行的 handler：别干了，尽快返回
+		return fmt.Errorf("pool: shutdown timeout: %w", ctx.Err())
+	}
+}
+
+func (p *Pool[T]) Stats() Stats {
+	return Stats{
+		Submitted: p.submitted.Load(),
+		Done:      p.done.Load(),
+		Failed:    p.failed.Load(),
+		Panicked:  p.panicked.Load(),
+		Queued:    len(p.tasks),
+	}
+}
+
+// ---------------- 使用示例：异步发送邮件 ----------------
+
+type Email struct {
+	To      string
+	Subject string
+}
+
+func sendEmail(ctx context.Context, e Email) error {
+	if e.To == "panic@x.com" {
+		panic("smtp client nil pointer")
+	}
+	select {
+	case <-time.After(30 * time.Millisecond):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if e.To == "bad@x.com" {
+		return errors.New("550 mailbox unavailable")
+	}
+	return nil
+}
+
+func main() {
+	pool := New(3, 4, sendEmail)
+
+	addrs := []string{"a@x.com", "b@x.com", "bad@x.com", "panic@x.com", "c@x.com", "d@x.com"}
+	for _, to := range addrs {
+		if err := pool.Submit(context.Background(), Email{To: to, Subject: "订单已发货"}); err != nil {
+			fmt.Println("submit:", err)
+		}
+	}
+	// 瞬间塞 20 个，演示背压：一部分会被拒绝
+	rejected := 0
+	for i := range 20 {
+		if err := pool.TrySubmit(Email{To: fmt.Sprintf("u%d@x.com", i)}); errors.Is(err, ErrQueueFull) {
+			rejected++
+		}
+	}
+	fmt.Println("TrySubmit 被拒绝:", rejected)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := pool.Shutdown(ctx); err != nil {
+		fmt.Println(err)
+	}
+	fmt.Println("关闭后提交:", pool.Submit(context.Background(), Email{To: "late@x.com"}))
+	fmt.Printf("%+v\n", pool.Stats())
+}
+</script>
+
+<div class="note note--pit"><div class="h">生产版里最容易写错的 3 个地方</div>
+<ol>
+  <li><b>Submit 和 Shutdown 的竞态。</b>如果只用一个 <code>atomic.Bool</code> 判断 closed：Submit 检查完 closed=false，还没发送，Shutdown 就关闭了 channel，接着 Submit 发送 → <b>panic</b>。所以"检查 + 发送"要放在同一把读锁里，Shutdown 用写锁，这样就把两者互相排开了。</li>
+  <li><b>recover 只能捕获当前 goroutine 的 panic</b>，而且必须写在 <code>defer</code> 里。所以它要放在 <code>run</code> 里（每个任务一层），不能写在 main 里。</li>
+  <li><b>Shutdown 超时后不要再等。</b>超时分支只 cancel 然后返回，由调用方决定是否直接退出进程；如果超时后还去 <code>wg.Wait()</code>，超时就失去了意义。</li>
+</ol>
+</div>
+
+<div class="note note--arch"><div class="h">架构延伸</div>
+<p>· <b>可调大小</b>：动态扩缩 worker 的需求比较少见，一般通过"多实例部署"做横向扩展，比在进程内调 N 简单可靠。<br>
+· <b>持久化</b>：进程内的 Pool 会在崩溃时丢任务。要求"不丢"的任务应该放到消息队列（Kafka/RabbitMQ/Redis Stream），Worker Pool 作为消费端，处理完再 ack。<br>
+· <b>优先级</b>：用两个 channel，在 select 里先非阻塞地检查高优先级队列，再去等两个队列。</p>
+</div>
+
+<h2 id="quiz"><span class="sn">1.4</span>业务填空题</h2>
+<p class="lead">先不看上面的讲解直接填。输入后按 Enter 可以检查并跳到下一个空。空格不影响判定。</p>
+
+<!-- ======================= Q1 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q1</span><span class="qt">电商：订单批量发货短信通知</span><span class="lv">难度 ★★☆ · 批处理型</span></div>
+  <p class="biz"><b>业务背景：</b>每天晚上 10 点，系统要给当天所有已发货订单（几万单）发短信。短信网关限制<b>最多 workers 个并发连接</b>，单次调用约 20ms，偶尔返回 503。要求：并发数固定；支持整体超时取消；返回每个订单的发送结果。</p>
+  <script type="text/x-go" data-title="p01/q1/main.go" data-file="p01/q1/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Order struct {
+	ID     int
+	UserID int
+}
+
+type NotifyResult struct {
+	OrderID int
+	Err     error
+}
+
+// sendSMS 模拟短信网关（已实现，无需修改）
+func sendSMS(ctx context.Context, o Order) error {
+	select {
+	case <-time.After(20 * time.Millisecond):
+		if o.ID%7 == 0 {
+			return fmt.Errorf("order %d: gateway 503", o.ID)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func NotifyAll(ctx context.Context, orders []Order, workers int) []NotifyResult {
+	jobs := make(chan Order, workers)
+	results := make(chan NotifyResult, workers)
+	var wg sync.WaitGroup
+
+	// 1) 生产者：把订单放上传送带
+	go func() {
+		defer ⟦close(jobs)⟧ // 💡 谁写谁关：生产者是 jobs 的唯一写方
+		for _, o := range orders {
+			select {
+			case ⟦jobs <- o⟧:
+			case ⟦<-ctx.Done()⟧: // 💡 整体超时后不再投递新订单
+				return
+			}
+		}
+	}()
+
+	// 2) 固定 workers 个工人
+	for i := 0; i < workers; i++ {
+		⟦wg.Add(1)⟧ // ⚠ 必须写在 go 语句之前
+		go func() {
+			⟦defer wg.Done()⟧
+			for o := ⟦range jobs⟧ {
+				err := sendSMS(ctx, o)
+				results <- NotifyResult{OrderID: o.ID, Err: err}
+			}
+		}()
+	}
+
+	// 3) 协调者：等所有工人退出后关闭 results
+	go func() {
+		⟦wg.Wait()⟧
+		⟦close(results)⟧ // ⚠ 顺序不能反，否则 worker 写已关闭的 channel 会 panic
+	}()
+
+	// 4) 主 goroutine 收集结果（必须和第 3 步并行，否则会死锁）
+	out := make([]NotifyResult, 0, len(orders))
+	for r := ⟦range results⟧ {
+		out = append(out, r)
+	}
+	return out
+}
+
+func main() {
+	orders := make([]Order, 50)
+	for i := range orders {
+		orders[i] = Order{ID: i + 1, UserID: 1000 + i}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	res := NotifyAll(ctx, orders, 5)
+	failed := 0
+	for _, r := range res {
+		if r.Err != nil {
+			failed++
+		}
+	}
+	// 50 单 / 5 并发 × 20ms ≈ 200ms
+	fmt.Printf("total=%d failed=%d cost≈%dms\n", len(res), failed, time.Since(start).Milliseconds()/10*10)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>close(jobs)</code>：生产者是 jobs 唯一的写方，用 defer 关闭，这样无论是正常发完还是因为 ctx 提前 return，jobs 都会被关闭，worker 的 range 才能结束。</li>
+      <li><span class="bn">②③</span><code>jobs &lt;- o</code> / <code>&lt;-ctx.Done()</code>：发送也可能阻塞（缓冲满了），所以发送要放进 select 并和 ctx 一起等。只写 <code>jobs &lt;- o</code> 的话，超时后生产者可能永远卡住，goroutine 泄漏。</li>
+      <li><span class="bn">④</span><code>wg.Add(1)</code>：必须在 <code>go</code> 之前执行。也可以在循环外一次性 <code>wg.Add(workers)</code>。</li>
+      <li><span class="bn">⑤</span><code>defer wg.Done()</code>：用 defer 保证即使 sendSMS panic 也会执行 Done（不过 panic 本身仍需 recover，见 Q2）。</li>
+      <li><span class="bn">⑥</span><code>range jobs</code>：jobs 关闭且排空后循环自动结束，这是 worker 退出的唯一条件。</li>
+      <li><span class="bn">⑦⑧</span><code>wg.Wait()</code> → <code>close(results)</code>：这是 Worker Pool 最核心的不变式——results 有多个写方，只有等所有写方都退出了才能关闭。</li>
+      <li><span class="bn">⑨</span><code>range results</code>：消费者用 range，results 关闭后循环结束，函数返回。</li>
+    </ol>
+    <p><b>追问：</b>ctx 超时后会发生什么？生产者停止投递并关闭 jobs → worker 取完缓冲里剩下的订单（sendSMS 收到 ctx 取消立即返回错误）→ 所有 worker 退出 → results 关闭 → 函数返回。<b>没有任何 goroutine 泄漏</b>，这就是"每一步都可以退出"的意思。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q2 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q2</span><span class="qt">视频平台：转码任务队列（常驻服务 + 优雅停机）</span><span class="lv">难度 ★★★ · 常驻服务型</span></div>
+  <p class="biz"><b>业务背景：</b>用户上传视频后，HTTP 接口把转码任务丢给后台队列，然后立刻返回"处理中"。转码很耗 CPU，所以只能开 GOMAXPROCS 个 worker。要求：① 队列满了接口要立刻返回 429，不能卡住 HTTP 请求；② 一个视频文件损坏导致 panic，不能让服务崩溃；③ 发版重启时，已入队的任务要尽量处理完，但最多等 <code>timeout</code>。</p>
+  <script type="text/x-go" data-title="p01/q2/main.go" data-file="p01/q2/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	ErrClosed    = errors.New("transcoder: closed")
+	ErrQueueFull = errors.New("transcoder: queue full")
+)
+
+type Video struct {
+	ID   string
+	Path string
+}
+
+type Transcoder struct {
+	queue  chan Video
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu     ⟦sync.RWMutex⟧ // 💡 Submit 之间可以并发（读锁），Shutdown 要独占（写锁）
+	closed bool
+
+	ok, failed, panicked atomic.Int64
+}
+
+func NewTranscoder(workers, queueSize int) *Transcoder {
+	ctx, cancel := context.WithCancel(context.Background())
+	t := &Transcoder{queue: make(chan Video, queueSize), ctx: ctx, cancel: cancel}
+	for i := 0; i < workers; i++ {
+		t.wg.Add(1)
+		go t.loop()
+	}
+	return t
+}
+
+func (t *Transcoder) loop() {
+	defer t.wg.Done()
+	for v := range t.queue {
+		t.safeRun(v)
+	}
+}
+
+func (t *Transcoder) safeRun(v Video) {
+	⟦defer⟧ func() {
+		if r := ⟦recover()⟧; r != nil { // ⚠ recover 只在 defer 函数里直接调用才有效
+			t.panicked.Add(1)
+			fmt.Printf("video %s panic: %v\n", v.ID, r)
+		}
+	}()
+	if err := transcode(t.ctx, v); err != nil {
+		t.failed.Add(1)
+		return
+	}
+	t.ok.Add(1)
+}
+
+// TrySubmit 给 HTTP handler 用：绝不阻塞
+func (t *Transcoder) TrySubmit(v Video) error {
+	t.mu.⟦RLock()⟧
+	defer t.mu.⟦RUnlock()⟧
+	if ⟦t.closed⟧ {
+		return ErrClosed // ⚠ 不检查就发送：关闭后的发送会 panic
+	}
+	select {
+	case t.queue <- v:
+		return nil
+	⟦default⟧: // 💡 select + default = 非阻塞发送
+		return ErrQueueFull
+	}
+}
+
+func (t *Transcoder) Shutdown(timeout time.Duration) error {
+	t.mu.⟦Lock()⟧ // 💡 写锁：等所有进行中的 TrySubmit 退出
+	if t.closed {
+		t.mu.Unlock()
+		return ErrClosed
+	}
+	t.closed = true
+	⟦close(t.queue)⟧
+	t.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		⟦t.wg.Wait()⟧
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.cancel()
+		return nil
+	case <-⟦time.After(timeout)⟧:
+		⟦t.cancel()⟧ // 💡 超时：通知还在跑的 transcode 立刻放弃
+		return errors.New("transcoder: shutdown timeout")
+	}
+}
+
+// transcode 模拟 ffmpeg（已实现）
+func transcode(ctx context.Context, v Video) error {
+	if v.Path == "" {
+		var p *Video
+		_ = p.Path // 模拟文件损坏导致的空指针 panic
+	}
+	select {
+	case <-time.After(40 * time.Millisecond):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func main() {
+	tc := NewTranscoder(2, 3)
+	accepted, rejected := 0, 0
+	for i := range 10 {
+		path := fmt.Sprintf("/data/v%d.mp4", i)
+		if i == 1 {
+			path = "" // 损坏文件
+		}
+		switch err := tc.TrySubmit(Video{ID: fmt.Sprint(i), Path: path}); {
+		case err == nil:
+			accepted++
+		case errors.Is(err, ErrQueueFull):
+			rejected++ // HTTP 层返回 429 Too Many Requests
+		}
+	}
+	fmt.Println("accepted:", accepted, "rejected(429):", rejected)
+	fmt.Println("shutdown:", tc.Shutdown(time.Second))
+	fmt.Println("after shutdown:", tc.TrySubmit(Video{ID: "x", Path: "/a"}))
+	fmt.Println("ok:", tc.ok.Load(), "failed:", tc.failed.Load(), "panicked:", tc.panicked.Load())
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>sync.RWMutex</code>：读锁让多个 TrySubmit 可以并发执行；写锁让 Shutdown 等它们全部结束。用 <code>sync.Mutex</code> 功能上也对，但所有提交会被串行化。</li>
+      <li><span class="bn">②③</span><code>defer</code> + <code>recover()</code>：recover 必须在 defer 的函数里<b>直接</b>调用。写成 <code>defer recover()</code> 或者在 defer 里再调用另一个封装了 recover 的函数，都捕获不到 panic。</li>
+      <li><span class="bn">④⑤</span><code>RLock()</code> / <code>RUnlock()</code>：把"检查 closed"和"发送"放在同一个临界区里，Shutdown 就不可能在两者之间关闭 channel。</li>
+      <li><span class="bn">⑥</span><code>t.closed</code>：关闭后返回 ErrClosed，HTTP 层可以返回 503，让负载均衡把流量切到其他实例。</li>
+      <li><span class="bn">⑦</span><code>default</code>：非阻塞发送。HTTP handler 绝对不能因为后台队列满了就卡住，否则请求会大量堆积，连接数被耗尽。</li>
+      <li><span class="bn">⑧</span><code>Lock()</code>：写锁要等所有读锁释放后才能拿到。拿到写锁意味着"此刻没有任何人在发送"。</li>
+      <li><span class="bn">⑨</span><code>close(t.queue)</code>：关闭后 worker 会把剩下的任务处理完，然后退出。</li>
+      <li><span class="bn">⑩</span><code>t.wg.Wait()</code>：放在单独的 goroutine 里，这样才能和超时一起 select。</li>
+      <li><span class="bn">⑪⑫</span><code>time.After(timeout)</code> / <code>t.cancel()</code>：超时后取消内部 ctx，transcode 里的 <code>&lt;-ctx.Done()</code> 立刻返回。也可以写成 <code>context.WithTimeout</code> 的形式。</li>
+    </ol>
+    <p><b>追问：</b>为什么 safeRun 要单独成一个函数，而不是把 defer recover 写在 loop 里？—— 写在 loop 里的话，第一次 panic 被捕获后 loop 函数就返回了，<b>这个 worker 就没了</b>，N 次 panic 之后 Pool 就没有 worker 了。每个任务一层 recover，worker 才能一直活着。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q3 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q3</span><span class="qt">物流：批量查询运单状态（保持顺序 + 单任务超时 + 统计）</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>业务背景：</b>前端一次传入最多 200 个运单号，后端并发调用快递公司接口，返回结果的<b>顺序必须和输入一致</b>（前端按下标渲染表格）。快递公司接口偶尔会卡住，所以<b>每个运单单独设 50ms 超时</b>，超时的标记为"查询超时"，不影响其他运单。还需要统计成功和超时的数量用于监控。</p>
+  <script type="text/x-go" data-title="p01/q3/main.go" data-file="p01/q3/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type TrackStatus struct {
+	No     string
+	Status string
+}
+
+type job struct {
+	⟦idx⟧ int // 💡 带上下标，结果才能放回原位置
+	no  string
+}
+
+func queryCarrier(ctx context.Context, no string) (string, error) {
+	d := 10 * time.Millisecond
+	if no[len(no)-1] == '9' {
+		d = 200 * time.Millisecond // 模拟卡住的请求
+	}
+	select {
+	case <-time.After(d):
+		return "运输中", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func BatchTrack(ctx context.Context, nos []string, workers int) ([]TrackStatus, int64, int64) {
+	out := ⟦make([]TrackStatus, len(nos))⟧ // 💡 预分配：每个 worker 只写自己的下标，无需加锁
+	var okCnt, timeoutCnt ⟦atomic.Int64⟧
+
+	jobs := make(chan job)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				// ⚠ 不要在 for 循环里写 defer cancel()：defer 要等函数返回才执行，cancel 会堆积到最后
+				jctx, cancel := ⟦context.WithTimeout(ctx, 50*time.Millisecond)⟧
+				st, err := queryCarrier(jctx, j.no)
+				⟦cancel()⟧ // 💡 用完立刻释放定时器
+				if err != nil {
+					st = "查询超时"
+					⟦timeoutCnt.Add(1)⟧
+				} else {
+					okCnt.Add(1)
+				}
+				out[⟦j.idx⟧] = TrackStatus{No: j.no, Status: st}
+			}
+		}()
+	}
+
+	for i, no := range nos {
+		jobs <- job{idx: ⟦i⟧, no: no}
+	}
+	close(jobs)
+	⟦wg.Wait()⟧ // 💡 这里没有 results channel，所以可以直接在主 goroutine 等待
+	return out, okCnt.⟦Load()⟧, timeoutCnt.Load()
+}
+
+func main() {
+	nos := []string{"SF001", "SF002", "SF009", "YT104", "YT105", "ZT119", "ZT200"}
+	start := time.Now()
+	res, ok, to := BatchTrack(context.Background(), nos, 3)
+	for _, r := range res {
+		fmt.Println(r.No, r.Status)
+	}
+	fmt.Printf("ok=%d timeout=%d 耗时<150ms=%v\n", ok, to, time.Since(start) < 150*time.Millisecond)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>idx</code>：保持顺序的通用方法是"任务带下标，结果写回原下标"，比收集完再排序更简单，也更快。</li>
+      <li><span class="bn">②</span><code>make([]TrackStatus, len(nos))</code>：必须<b>预先分配长度</b>（不是容量）。多个 goroutine 写同一个切片的<b>不同下标</b>不是数据竞争；但如果用 append，就是竞争了。</li>
+      <li><span class="bn">③</span><code>atomic.Int64</code>：多个 worker 并发计数，用 atomic 比加锁更轻量。Go 1.19 起推荐用这种类型化的 atomic。</li>
+      <li><span class="bn">④⑤</span><code>context.WithTimeout(ctx, 50*time.Millisecond)</code> + <code>cancel()</code>：从父 ctx 派生，所以父 ctx 取消时也会生效。在循环里要<b>立刻</b>调用 cancel，不要用 defer。</li>
+      <li><span class="bn">⑥</span><code>timeoutCnt.Add(1)</code>：失败计数。</li>
+      <li><span class="bn">⑦⑧</span><code>j.idx</code> / <code>i</code>：写回原位置。</li>
+      <li><span class="bn">⑨</span><code>wg.Wait()</code>：这里结果直接写进切片，没有需要排空的 results channel，所以主 goroutine 可以直接 Wait，不会死锁。注意 <b>wg.Wait() 建立了 happens-before 关系</b>，Wait 返回后读 out 是安全的（第 09 章内存模型会讲）。</li>
+      <li><span class="bn">⑩</span><code>Load()</code>：atomic 的值要用 Load 读取。</li>
+    </ol>
+    <p><b>总耗时：</b>2 个"卡住"的请求各占一个 worker 50ms，其余请求 10ms，3 个 worker 总共约 70ms，远小于不设超时时的 200ms+。<b>单任务超时是防止"一个慢请求拖垮整批"的关键。</b></p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">1.5</span>本章要点（背下来）</h2>
+<ul>
+  <li><b>一句话：</b>固定 N 个 worker + 有界队列 = 并发上限 + 背压。</li>
+  <li><b>关闭顺序：</b><code>close(jobs)</code> → <code>wg.Wait()</code> → <code>close(results)</code>；"等待 + 关闭"放在单独的 goroutine 里，和消费并行。</li>
+  <li><b>常驻服务型四件套：</b>读写锁保护的 Submit / TrySubmit、每个任务一层 recover、Shutdown 带超时、atomic 指标。</li>
+  <li><b>顺序：</b>任务带下标，结果写入预分配的切片。</li>
+  <li><b>和其他模式的关系：</b>Worker Pool 是 Fan-out 的"常驻版"；在一次性批处理里，errgroup + SetLimit 往往写起来更短（见第 05 章）。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

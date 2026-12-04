@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>02 Pipeline 流水线 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">PATTERN 02 · PIPELINE</div>
+  <h1>Pipeline：让数据像流水线一样逐段加工</h1>
+  <p>数据按阶段流动，每个阶段（stage）是一个 goroutine，阶段之间用 channel 连接。它解决的问题是：<b>多步骤处理时，让各个步骤同时运转</b>——第 1 步在读第 3 条数据时，第 2 步在处理第 2 条，第 3 步在写第 1 条。总耗时从"各步骤之和 × N"变成了"最慢那一步 × N"。</p>
+  <div class="meta"><span class="chip c">chan</span><span class="chip c">defer close</span><span class="chip c">context</span><span class="chip">ETL · 日志处理 · 多步骤数据加工</span></div>
+</header>
+
+<h2 id="model"><span class="sn">2.1</span>对象建模：Stage 就是一个对象</h2>
+<p class="lead">把 Pipeline 想成<b>汽车装配线</b>：每个工位（Stage）只做一道工序，传送带（channel）把半成品送到下一个工位。每个工位都只管<b>自己的出料口</b>。</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">Stage[In, Out]<small>工位：一个 goroutine + 一个输出 channel</small></div>
+  <div><span class="lb">INPUT</span><br>- ctx&nbsp;&nbsp;context.Context <i>// 全线急停按钮</i><br>- in&nbsp;&nbsp;&nbsp;&lt;-chan In&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// 上游出料口（只读）</i></div>
+  <div><span class="lb">OWNS</span><br>- out&nbsp;&nbsp;chan Out&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// 自己创建、自己写、自己关</i></div>
+  <div><span class="lb">BEHAVIOR</span><br>+ Run(ctx, in) &lt;-chan Out<br>&nbsp;&nbsp;for v := range in { out &lt;- f(v) }</div>
+  <div class="inv">不变式：① 只关闭自己的 out（defer close）② 每次发送都和 ctx.Done() 一起 select ③ in 关闭 → 处理完剩余数据 → 关闭 out</div>
+</div>
+<div class="uml">
+  <div class="nm">三种角色<small>Source / Stage / Sink</small></div>
+  <div><span class="lb">SOURCE（源头）</span><br>func(ctx) &lt;-chan T<br><i>没有输入，从 DB/文件/MQ 读数据</i></div>
+  <div><span class="lb">STAGE（中间段）</span><br>func(ctx, &lt;-chan A) &lt;-chan B<br><i>Map / Filter / Batch / 解析 / 富化</i></div>
+  <div><span class="lb">SINK（终点）</span><br>func(ctx, &lt;-chan T) error<br><i>没有输出，写 DB / 发 MQ / 汇总；在调用方 goroutine 里运行，决定整条线何时结束</i></div>
+</div>
+</div>
+
+<div class="note note--oop"><div class="h">面向对象视角：Stage 是"可组合的对象"</div>
+<p>所有 Stage 都有相同的"形状"：<code>&lt;-chan A → &lt;-chan B</code>，所以它们可以像乐高一样拼起来：<code>sink(filter(parse(source())))</code>。这是<b>组合优于继承</b>的典型例子，也和设计模式里的<b>责任链 / 装饰器</b>是同一个思想。</p>
+<p><b>封装</b>：Stage 函数返回 <code>&lt;-chan Out</code>（只读）。调用方在类型层面就无法写入或关闭它，"只有拥有者能关闭"这条规则由编译器来保证。</p>
+<p><b>单一职责</b>：一个 Stage 只做一件事，所以可以单独测试（给它喂一个 channel，检查输出），也能单独对某一段做扩容（Fan-out，见第 03 章）。</p>
+</div>
+
+<h3>数据流与关闭传播</h3>
+<pre class="diagram">
+  正常结束：关闭从上游向下游传递（像多米诺骨牌）
+  Source ──c1──▶ Parse ──c2──▶ Filter ──c3──▶ Sink
+  close(c1) ──▶ range c1 结束 → close(c2) ──▶ range c2 结束 → close(c3) ──▶ Sink 返回
+
+  提前结束：取消从下游向上游传递（必须靠 ctx）
+  Sink 拿到前 10 条就够了 → cancel()
+        ▲                    │
+        └── 所有 stage 的 select 里都有 case &lt;-ctx.Done(): return ──┘
+  ⚠ 没有 ctx：Sink 不读了 → Filter 阻塞在 c3&lt;- → Parse 阻塞在 c2&lt;- → Source 阻塞在 c1&lt;-  = 全部泄漏
+</pre>
+
+<h2 id="design"><span class="sn">2.2</span>架构设计：按 8 问做决策</h2>
+<table class="tbl">
+  <tr><th>问题</th><th>Pipeline 的决策</th></tr>
+  <tr><td>Q1 并发度</td><td>默认每段 1 个 goroutine。<b>找出瓶颈段</b>（最慢的那段），只对它做 Fan-out。整条线的吞吐由最慢的段决定。</td></tr>
+  <tr><td>Q2 背压</td><td>无缓冲或小缓冲 channel 天然就是背压：下游慢，上游自动就被卡住，内存不会涨。缓冲区只用来<b>吸收抖动</b>，不能拿来解决"持续变慢"的问题。</td></tr>
+  <tr><td>Q3 所有权</td><td>每个 Stage <code>defer close(out)</code>，绝不关闭 in。</td></tr>
+  <tr><td>Q4 取消</td><td>所有 Stage 共享同一个 ctx。<b>每一个可能阻塞的发送</b>都要放进 select。接收时 <code>range in</code> 可以接受（上游会因为 ctx 关闭 in），但如果要尽快响应，也可以 select 接收。</td></tr>
+  <tr><td>Q5 错误</td><td>三种方案：<br>A. <b>错误也是数据</b>：传 <code>Result{Val, Err}</code>，由 Sink 决定怎么处理（适合"脏数据跳过"）；<br>B. <b>错误通道</b>：每个 stage 额外返回 <code>&lt;-chan error</code>（比较繁琐）；<br>C. <b>errgroup 驱动</b>：每个 stage 是 <code>g.Go</code>，任意一个返回 error，整条线都被取消（<b>生产首选</b>，Q3 会练）。</td></tr>
+  <tr><td>Q6 panic</td><td>每个 stage goroutine 的顶层 recover，转成 error 交给 errgroup。</td></tr>
+  <tr><td>Q7 顺序</td><td>单 goroutine 的 Stage 天然保序；一旦做了 Fan-out 就会乱序，需要带序号重排。</td></tr>
+  <tr><td>Q8 可观测</td><td>每段统计 in/out 数量和处理耗时；看各段 channel 的 <code>len()</code>，<b>积压的位置就在瓶颈的上游</b>。</td></tr>
+</table>
+
+<div class="note note--arch"><div class="h">架构师判断：什么时候不该用 channel 流水线</div>
+<p>channel 每次传递都要加锁、可能还要调度 goroutine，单次开销大约在<b>几十到几百纳秒</b>。如果每一步只是内存里的简单计算（比如 <code>x*2</code>），流水线反而会比普通 for 循环慢很多。</p>
+<p><b>判断标准：</b>只有当某一步有<b>IO 等待</b>（网络、磁盘）或者<b>重 CPU 计算</b>，而且你希望多个步骤<b>同时进行</b>时才用。纯内存的顺序变换，用普通函数或者 Go 1.23 的 <code>iter.Seq</code> 迭代器就够了。</p>
+</div>
+
+<h2 id="code"><span class="sn">2.3</span>代码实现</h2>
+
+<h3>① 教学版：生成 → 平方 → 打印</h3>
+<script type="text/x-go" data-title="p02/demo/main.go" data-file="p02/demo/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+)
+
+// Source：没有输入，只有输出
+func gen(ctx context.Context, nums ...int) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out) // 自己的 out 自己关
+		for _, n := range nums {
+			select {
+			case out <- n:
+			case <-ctx.Done(): // 下游不要了 → 我也退出
+				return
+			}
+		}
+	}()
+	return out // 返回只读，调用方无法 close
+}
+
+// Stage：输入 <-chan int，输出 <-chan int
+func sq(ctx context.Context, in <-chan int) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for n := range in {
+			select {
+			case out <- n * n:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // 💡 main 返回时通知所有 stage 退出
+
+	// 组合：Stage 的形状一样，所以可以嵌套
+	for v := range sq(ctx, sq(ctx, gen(ctx, 1, 2, 3, 4, 5))) {
+		fmt.Println(v)
+		if v > 100 {
+			break // 提前退出：靠 defer cancel() 让上游 goroutine 全部退出
+		}
+	}
+}
+</script>
+
+<h3>② 最典型的错误：下游提前退出导致上游泄漏</h3>
+<script type="text/x-go" data-kind="bad" data-title="没有 ctx 的流水线">
+func gen(nums ...int) <-chan int {
+	out := make(chan int)
+	go func() {
+		for _, n := range nums {
+			out <- n // ⚠ 下游 break 之后，这里永远阻塞，goroutine 泄漏
+		}
+		close(out)
+	}()
+	return out
+}
+
+for v := range gen(1, 2, 3, 4, 5) {
+	if v == 2 {
+		break // ⚠ gen 里的 goroutine 再也退不出来了。HTTP 服务里每个请求漏一个，几天后 OOM
+	}
+}
+</script>
+
+<h3>③ 另一个错误：Stage 关闭了上游的 channel</h3>
+<script type="text/x-go" data-kind="bad" data-title="关错了 channel">
+func parse(in chan string) <-chan Record { // ⚠ 参数应该是 <-chan string，这样编译器会阻止你 close
+	out := make(chan Record)
+	go func() {
+		defer close(in) // ⚠ 关闭了别人的 channel：上游再发送就会 panic
+		// ...
+	}()
+	return out
+}
+</script>
+
+<h3>④ 生产版：泛型 Stage 工具库</h3>
+<p>把常用的 Stage 写成泛型函数，项目里的流水线就可以像搭积木一样拼出来。注意 <code>Batch</code> 里的两个细节：<b>按数量或按时间都会触发刷新</b>，以及<b>发送之后必须重新分配 buf</b>。</p>
+<script type="text/x-go" data-title="p02/lib/main.go —— 泛型流水线工具" data-file="p02/lib/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// send 是所有 stage 共用的"可取消发送"。返回 false 表示应当退出
+func send[T any](ctx context.Context, out chan<- T, v T) bool {
+	select {
+	case out <- v:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// FromSlice：Source
+func FromSlice[T any](ctx context.Context, items []T) <-chan T {
+	out := make(chan T)
+	go func() {
+		defer close(out)
+		for _, v := range items {
+			if !send(ctx, out, v) {
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Map：一对一变换
+func Map[A, B any](ctx context.Context, in <-chan A, f func(A) B) <-chan B {
+	out := make(chan B)
+	go func() {
+		defer close(out)
+		for v := range in {
+			if !send(ctx, out, f(v)) {
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Filter：保留满足条件的元素
+func Filter[T any](ctx context.Context, in <-chan T, keep func(T) bool) <-chan T {
+	out := make(chan T)
+	go func() {
+		defer close(out)
+		for v := range in {
+			if keep(v) && !send(ctx, out, v) {
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Batch：攒批。数量够 size 或者等了 maxWait 就向下游发送一批（批量写库的标准前置步骤）
+func Batch[T any](ctx context.Context, in <-chan T, size int, maxWait time.Duration) <-chan []T {
+	out := make(chan []T)
+	go func() {
+		defer close(out)
+		buf := make([]T, 0, size)
+		ticker := time.NewTicker(maxWait)
+		defer ticker.Stop()
+
+		flush := func() bool {
+			if len(buf) == 0 {
+				return true
+			}
+			ok := send(ctx, out, buf)
+			buf = make([]T, 0, size) // ⚠ 不能 buf = buf[:0]：下游还持有同一个底层数组
+			return ok
+		}
+
+		for {
+			select {
+			case v, ok := <-in:
+				if !ok { // 上游结束：把剩下的不满一批的数据也发出去
+					flush()
+					return
+				}
+				buf = append(buf, v)
+				if len(buf) >= size && !flush() {
+					return
+				}
+			case <-ticker.C: // 数据稀疏时，不能让数据在 buf 里无限期等着
+				if !flush() {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	raw := []string{"10", "x", "25", "3", "", "41", "7", "99"}
+	nums := Map(ctx, FromSlice(ctx, raw), func(s string) int {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return -1
+		}
+		return n
+	})
+	valid := Filter(ctx, nums, func(n int) bool { return n >= 0 })
+	for batch := range Batch(ctx, valid, 4, 50*time.Millisecond) {
+		fmt.Println("写入一批:", batch)
+	}
+}
+</script>
+
+<div class="note note--pit"><div class="h">易错点汇总</div>
+<ol>
+  <li><b>每一个发送都要能被取消</b>。只在接收处 select 而发送处直接 <code>out &lt;- v</code>，取消后仍然会泄漏。</li>
+  <li><b>Batch 发送后复用 buf</b>（<code>buf = buf[:0]</code>）：下游拿到的切片和你接下来 append 的是同一块内存，数据会被覆盖，-race 也会报数据竞争。</li>
+  <li><b>上游关闭时忘记 flush 最后一批</b>：最后不满一批的数据会丢掉，而且这种问题在测试里很难发现，因为测试数据量往往刚好是批大小的整数倍。</li>
+  <li><b>用 <code>time.After</code> 代替 Ticker</b>：每次循环都会创建一个新的定时器，并且每来一条数据计时就重新开始，数据持续到来时永远触发不了按时间刷新。</li>
+</ol>
+</div>
+
+<h2 id="quiz"><span class="sn">2.4</span>业务填空题</h2>
+
+<!-- ======================= Q1 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q1</span><span class="qt">运维：Nginx 日志分析流水线（读取 → 解析 → 过滤 → 统计）</span><span class="lv">难度 ★★☆</span></div>
+  <p class="biz"><b>业务背景：</b>从日志文件逐行读取 access log，解析出 path 和状态码，只保留 5xx 错误，最后按 path 统计次数，用于报警。格式不对的行直接跳过。要求：所有 stage 都能被 ctx 取消；每个 stage 只关闭自己的输出。</p>
+  <script type="text/x-go" data-title="p02/q1/main.go" data-file="p02/q1/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type Access struct {
+	Path   string
+	Status int
+}
+
+// Source：读取日志行（真实场景是 bufio.Scanner 读文件）
+func readLines(ctx context.Context, lines []string) ⟦<-chan string⟧ { // 💡 对外暴露只读方向
+	out := make(chan string)
+	go func() {
+		⟦defer close(out)⟧
+		for _, l := range lines {
+			select {
+			case out <- l:
+			case ⟦<-ctx.Done()⟧:
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Stage：解析。格式不对的行跳过，不往下游发
+func parse(ctx context.Context, in ⟦<-chan string⟧) <-chan Access {
+	out := make(chan Access)
+	go func() {
+		defer close(out)
+		for line := ⟦range in⟧ {
+			f := strings.Fields(line) // 格式: "GET /api/order 502"
+			if len(f) != 3 {
+				⟦continue⟧ // 💡 脏数据跳过，不是 return（return 会让整条线停掉）
+			}
+			code, err := strconv.Atoi(f[2])
+			if err != nil {
+				continue
+			}
+			select {
+			case out <- Access{Path: f[1], Status: code}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Stage：只保留 5xx
+func only5xx(ctx context.Context, in <-chan Access) <-chan Access {
+	out := make(chan Access)
+	go func() {
+		defer close(out)
+		for a := range in {
+			if ⟦a.Status < 500⟧ {
+				continue
+			}
+			select {
+			case ⟦out <- a⟧:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// Sink：在调用方 goroutine 里运行，返回时整条线就结束了
+func count(ctx context.Context, in <-chan Access) map[string]int {
+	stat := map[string]int{} // 💡 只有 Sink 这一个 goroutine 写 map，不需要加锁
+	for {
+		select {
+		case a, ok := ⟦<-in⟧:
+			if ⟦!ok⟧ { // 上游关闭 = 数据处理完了
+				return stat
+			}
+			stat[a.Path]++
+		case <-ctx.Done():
+			return stat
+		}
+	}
+}
+
+func main() {
+	logs := []string{
+		"GET /api/order 200", "POST /api/pay 502", "bad line",
+		"GET /api/order 500", "POST /api/pay 503", "GET /api/user 404",
+		"POST /api/pay 502", "GET /api/order abc",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	⟦defer cancel()⟧
+
+	stat := count(ctx, only5xx(ctx, parse(ctx, readLines(ctx, logs))))
+	fmt.Println("/api/pay:", stat["/api/pay"], "/api/order:", stat["/api/order"])
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>&lt;-chan string</code>：返回只读 channel，调用方在类型上就无法写入或关闭。</li>
+      <li><span class="bn">②</span><code>defer close(out)</code>：Stage 第一条不变式。用 defer 能保证从任何 return 路径退出时都会关闭。</li>
+      <li><span class="bn">③</span><code>&lt;-ctx.Done()</code>：让发送可以被取消。</li>
+      <li><span class="bn">④</span><code>&lt;-chan string</code>：参数也写成只读方向，这样 stage 里误写 <code>close(in)</code> 会直接编译失败。</li>
+      <li><span class="bn">⑤</span><code>range in</code>：上游关闭 in 后循环自然结束。</li>
+      <li><span class="bn">⑥</span><code>continue</code>：<b>数据级错误</b>（单行脏数据）跳过即可；<b>系统级错误</b>（数据库连不上）才需要停掉整条线（见 Q3）。</li>
+      <li><span class="bn">⑦</span><code>a.Status &lt; 500</code>：过滤条件。</li>
+      <li><span class="bn">⑧</span><code>out &lt;- a</code>：可取消的发送。</li>
+      <li><span class="bn">⑨⑩</span><code>&lt;-in</code> / <code>!ok</code>：在 select 里接收时要用 comma-ok 判断 channel 是否已经关闭。如果不判断，关闭后会不停地收到零值，形成死循环（CPU 100%），还会把空 path 计数进去。</li>
+      <li><span class="bn">⑪</span><code>defer cancel()</code>：WithCancel 返回的 cancel 一定要调用，go vet 会检查这一点（lostcancel）。</li>
+    </ol>
+    <p>结果：<code>/api/pay: 3 /api/order: 1</code>。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q2 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q2</span><span class="qt">数据同步：用户行为事件攒批写入 ClickHouse</span><span class="lv">难度 ★★★ · Batch Stage</span></div>
+  <p class="biz"><b>业务背景：</b>埋点事件从 MQ 源源不断地进来。ClickHouse 不适合逐条插入，要求<b>每批 100 条或者每 1 秒</b>写一次（哪个先满足就按哪个来）。流量低的时候，也不能让事件在内存里等太久。停机时剩余的事件必须全部写完。（为了运行快，示例里用的是 batch=3、200ms）</p>
+  <script type="text/x-go" data-title="p02/q2/main.go" data-file="p02/q2/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+type Event struct {
+	UID    int
+	Action string
+}
+
+func batchEvents(ctx context.Context, in <-chan Event, size int, maxWait time.Duration) <-chan []Event {
+	out := make(chan []Event)
+	go func() {
+		defer close(out)
+		buf := make([]Event, 0, size)
+		ticker := ⟦time.NewTicker(maxWait)⟧ // ⚠ 不要在循环里用 time.After：每来一条数据计时就重新开始
+		⟦defer ticker.Stop()⟧
+
+		flush := func() bool {
+			if ⟦len(buf) == 0⟧ {
+				return true // 💡 空批次不要发，避免产生大量空的写入请求
+			}
+			select {
+			case out <- buf:
+			case <-ctx.Done():
+				return false
+			}
+			buf = ⟦make([]Event, 0, size)⟧ // ⚠ 不能写 buf[:0]，下游还在使用这块内存
+			return true
+		}
+
+		for {
+			select {
+			case e, ok := <-in:
+				if !ok {
+					⟦flush()⟧ // 💡 上游结束：发出最后不满一批的数据
+					return
+				}
+				buf = ⟦append(buf, e)⟧
+				if len(buf) >= ⟦size⟧ && !flush() {
+					return
+				}
+			case ⟦<-ticker.C⟧:
+				if !flush() {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	events := make(chan Event)
+	go func() {
+		defer close(events)
+		for i := 1; i <= 7; i++ { // 前 7 条快速到达
+			events <- Event{UID: i, Action: "click"}
+		}
+		time.Sleep(300 * time.Millisecond) // 流量低谷：等待时间超过 maxWait
+		events <- Event{UID: 8, Action: "pay"}
+	}()
+
+	for batch := range batchEvents(ctx, events, 3, 200*time.Millisecond) {
+		uids := make([]int, 0, len(batch))
+		for _, e := range batch {
+			uids = append(uids, e.UID)
+		}
+		fmt.Println("INSERT batch:", uids)
+	}
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>time.NewTicker(maxWait)</code> + <code>defer ticker.Stop()</code>：Ticker 不 Stop 会一直存在（Go 1.23 起即使不 Stop 也能被 GC 回收，但显式 Stop 仍然是好习惯）。</li>
+      <li><span class="bn">③</span><code>len(buf) == 0</code>：定时器触发时可能并没有数据。</li>
+      <li><span class="bn">④</span><code>make([]Event, 0, size)</code>：发送出去的切片所有权已经交给了下游，自己必须换一块新的内存。这是 Batch 最隐蔽的 bug。</li>
+      <li><span class="bn">⑤</span><code>flush()</code>：上游关闭时一定要发出剩余数据，否则停机时会丢数据。</li>
+      <li><span class="bn">⑥⑦</span><code>append(buf, e)</code> / <code>size</code>：数量触发。</li>
+      <li><span class="bn">⑧</span><code>&lt;-ticker.C</code>：时间触发。</li>
+    </ol>
+    <p>输出（大致）：<code>[1 2 3]</code>、<code>[4 5 6]</code>、<code>[7]</code>（由定时器触发）、<code>[8]</code>（上游关闭时触发）。</p>
+    <p><b>进阶思考：</b>这里的定时器是"固定周期"的，可能出现刚刷新完一批，紧接着又因为定时器触发刷新一条的情况。更精细的做法是"<b>从这一批第一条数据到达时开始计时</b>"：用 <code>timer.Reset</code>，在 buf 为空时把定时器 channel 设为 nil，以此禁用这个分支。有兴趣可以自己改写。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q3 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q3</span><span class="qt">财务：对账文件处理流水线（errgroup 驱动，出错整条线停止）</span><span class="lv">难度 ★★★★ · 生产首选写法</span></div>
+  <p class="biz"><b>业务背景：</b>每天凌晨从银行下载对账文件 → 逐行解析成交易记录 → 写入数据库。和日志不同，<b>财务数据不允许跳过任何一行</b>：任何一行解析失败或者写库失败，整条流水线都必须立刻停止（之后整批重跑）。使用 <code>errgroup.WithContext</code>：任意一个 stage 返回 error，ctx 就会被取消，其他 stage 随之退出，<code>g.Wait()</code> 返回第一个错误。</p>
+  <script type="text/x-go" data-title="p02/q3/main.go" data-file="p02/q3/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type Txn struct {
+	ID     string
+	Amount int64 // 金额单位：分。⚠ 金额不要用 float64
+}
+
+func Reconcile(ctx context.Context, lines []string, save func(context.Context, Txn) error) (int, error) {
+	g, ctx := ⟦errgroup.WithContext(ctx)⟧ // 💡 用派生出来的 ctx 覆盖外层 ctx，后续所有 stage 都用它
+
+	// Stage 1：读取
+	rawCh := make(chan string)
+	g.Go(func() error {
+		⟦defer close(rawCh)⟧
+		for _, l := range lines {
+			select {
+			case rawCh <- l:
+			case <-ctx.Done():
+				return ⟦ctx.Err()⟧
+			}
+		}
+		return nil
+	})
+
+	// Stage 2：解析。遇到坏行直接返回 error → 整条线被取消
+	txnCh := make(chan Txn)
+	g.Go(func() error {
+		defer close(txnCh)
+		for l := range rawCh {
+			parts := strings.Split(l, ",")
+			if len(parts) != 2 {
+				return ⟦fmt.Errorf("bad line %q", l)⟧
+			}
+			amt, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse amount %q: %w", l, err) // 💡 %w 保留错误链，方便 errors.Is/As
+			}
+			select {
+			case txnCh <- Txn{ID: parts[0], Amount: amt}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+
+	// Stage 3：写库（Sink）
+	saved := 0
+	g.Go(func() error {
+		for t := range txnCh {
+			if err := save(ctx, t); err != nil {
+				return err
+			}
+			⟦saved++⟧ // 💡 只有这一个 goroutine 写 saved；在 g.Wait() 之后读是安全的
+		}
+		return nil
+	})
+
+	err := ⟦g.Wait()⟧ // 等所有 stage 结束，返回第一个非 nil 的 error
+	return saved, err
+}
+
+func main() {
+	save := func(ctx context.Context, t Txn) error {
+		if t.ID == "T-boom" {
+			return errors.New("db: connection reset")
+		}
+		return nil
+	}
+
+	n, err := Reconcile(context.Background(), []string{"T1,100", "T2,250", "T3,999"}, save)
+	fmt.Println("case1 saved:", n, "err:", err)
+
+	n, err = Reconcile(context.Background(), []string{"T1,100", "T2,oops", "T3,5"}, save)
+	fmt.Println("case2 saved:", n, "err:", err)
+
+	n, err = Reconcile(context.Background(), []string{"T1,100", "T-boom,1", "T3,5"}, save)
+	fmt.Println("case3 saved:", n, "err:", err)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>errgroup.WithContext(ctx)</code>：返回 Group 和派生出的 ctx。任何一个 <code>g.Go</code> 返回非 nil error 时，这个 ctx 会被取消。<b>易错：</b>写成 <code>g, gctx := ...</code> 但后面还在用外层的 ctx，取消就不会生效。用同名变量覆盖是常见写法。</li>
+      <li><span class="bn">②</span><code>defer close(rawCh)</code>：errgroup 并没有改变 channel 的所有权规则，每个 stage 依然负责关闭自己的输出。</li>
+      <li><span class="bn">③</span><code>ctx.Err()</code>：被取消时返回 <code>context.Canceled</code>。errgroup 只保留<b>第一个</b>错误，所以真正的根因（比如 bad line）不会被它覆盖掉。</li>
+      <li><span class="bn">④</span><code>fmt.Errorf("bad line %q", l)</code>：返回 error，触发整组取消。</li>
+      <li><span class="bn">⑤</span><code>saved++</code>：只被一个 goroutine 写；<code>g.Wait()</code> 内部有 WaitGroup，Wait 返回后读 saved 没有数据竞争。</li>
+      <li><span class="bn">⑥</span><code>g.Wait()</code>：阻塞直到所有 g.Go 都返回。</li>
+    </ol>
+    <p><b>为什么 Stage 2 出错后 Stage 1 不会卡住？</b> Stage 2 返回 → ctx 被取消 → Stage 1 的 select 走 <code>ctx.Done()</code> 分支并返回。<b>为什么 Stage 3 不会卡住？</b> Stage 2 返回时 defer 关闭了 txnCh → Stage 3 的 range 结束。每个 stage 都有退出路径，这就是 errgroup 流水线可靠的原因。</p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">2.5</span>本章要点</h2>
+<ul>
+  <li><b>Stage 的形状：</b><code>func(ctx, in &lt;-chan A) &lt;-chan B</code>，函数内创建 out，<code>defer close(out)</code>，启动 goroutine，返回只读 channel。</li>
+  <li><b>两个传播方向：</b>"关闭"从上游传到下游；"取消"借助 ctx 从下游传到上游。</li>
+  <li><b>错误策略：</b>数据级错误跳过或记录；系统级错误用 errgroup 让整条线停止。</li>
+  <li><b>性能：</b>整条线的速度取决于最慢的 stage → 对它做 Fan-out（下一章）。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

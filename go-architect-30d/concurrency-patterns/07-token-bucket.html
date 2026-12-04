@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>07 Token Bucket 令牌桶 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">PATTERN 07 · TOKEN BUCKET</div>
+  <h1>Token Bucket：按速率发放令牌，没有令牌就拒绝或等待</h1>
+  <p>桶里最多放 <code>burst</code> 个令牌，以每秒 <code>rate</code> 个的速度补充，桶满了就不再增加。每个请求要先拿到一个令牌才能执行。它同时做到了两件事：<b>长期平均速率不超过 rate</b>，<b>允许最多 burst 个请求的短时突发</b>。前 6 个模式控制的是"并发数"，令牌桶控制的是"<b>速率</b>"。</p>
+  <div class="meta"><span class="chip c">sync.Mutex</span><span class="chip c">time.Now</span><span class="chip c">golang.org/x/time/rate</span><span class="chip">入口限流 · 下游保护 · 平滑流量</span></div>
+</header>
+
+<h2 id="model"><span class="sn">7.1</span>对象建模：一个带状态的 Bucket 对象</h2>
+<p class="lead">比喻成<b>游乐园的取号机</b>：机器每秒吐出 rate 张号码牌，最多攒 burst 张；来一个游客拿走一张；没有号码牌时，要么让游客离开（Allow → false），要么让他排队等（Wait）。</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">Bucket<small>令牌桶</small></div>
+  <div><span class="lb">STATE（被 mu 保护）</span><br>- rate&nbsp;&nbsp;&nbsp;float64&nbsp;&nbsp;&nbsp;<i>// 每秒补充多少个</i><br>- burst&nbsp;&nbsp;float64&nbsp;&nbsp;&nbsp;<i>// 桶的容量</i><br>- tokens float64&nbsp;&nbsp;&nbsp;<i>// 当前令牌数，可以是小数</i><br>- last&nbsp;&nbsp;&nbsp;time.Time <i>// 上次补充的时间</i></div>
+  <div><span class="lb">BEHAVIOR</span><br>- refill(now)&nbsp;&nbsp;<i>// 私有：懒补充</i><br>+ Allow() bool&nbsp;<i>// 非阻塞</i><br>+ Wait(ctx) error <i>// 阻塞直到拿到令牌或 ctx 取消</i></div>
+  <div class="inv">不变式：0 ≤ tokens ≤ burst；所有字段只在持有 mu 时读写</div>
+</div>
+<div>
+<div class="note note--why" style="margin-top:14px"><div class="h">核心算法：懒补充（Lazy Refill）</div>
+<p><b>不需要</b>开一个后台 goroutine 每隔一段时间往桶里加令牌。只需要在每次请求到来时，根据"距离上次补充过了多久"<b>一次性算出</b>应该补多少：</p>
+<p><code>tokens = min(burst, tokens + elapsed.Seconds() × rate)</code><br><code>last = now</code></p>
+<p>好处：没有后台 goroutine，没有定时器，<b>一百万个用户的限流器只占一百万个小结构体</b>。官方的 <code>rate.Limiter</code> 也是这么实现的。</p>
+</div>
+</div>
+</div>
+
+<div class="note note--oop"><div class="h">面向对象视角：封装出来的"不变式守护者"</div>
+<p><code>tokens</code>、<code>last</code> 都是私有字段，外部只能通过 <code>Allow/Wait</code> 修改它们，所以"0 ≤ tokens ≤ burst"这个不变式<b>只需要在一个地方维护</b>（refill 里的 min）。这就是封装的价值：<b>把不变式的维护范围缩小到对象内部</b>。</p>
+<p>对外只依赖一个小接口：<code>type Limiter interface { Allow() bool; Wait(ctx) error }</code>。手写的 Bucket、<code>rate.Limiter</code>、Redis 分布式限流器都能实现这个接口，业务代码不需要关心具体是哪一种。</p>
+</div>
+
+<pre class="diagram">
+  rate=2/s, burst=5
+
+  时间(s)   0    0.0   0.0   0.0   0.0   0.0   0.0   0.5   1.0   1.5
+  请求       -    ①    ②    ③    ④    ⑤    ⑥    ⑦    ⑧    ⑨
+  tokens    5.0  4.0   3.0   2.0   1.0   0.0   0.0   0.0   0.0   0.0
+  结果           ✔    ✔    ✔    ✔    ✔    ✘    ✔    ✔    ✔
+                 └──── 突发 5 个全部放行 ───┘     └─ 之后稳定在每 0.5s 放行 1 个 ─┘
+  ⑦: 0.5s × 2/s = 补 1 个 → 用掉 → 0
+</pre>
+
+<h2 id="design"><span class="sn">7.2</span>架构设计</h2>
+<table class="tbl">
+  <tr><th>问题</th><th>决策</th></tr>
+  <tr><td>rate 和 burst 怎么定</td><td>rate = 下游可以<b>持续</b>承受的 QPS（压测得到，再留 20%～30% 余量）；burst = 能接受的瞬时峰值，通常是 rate 的 1～2 倍。<b>burst 太小</b>会误伤正常的突发流量（比如页面一次发出 5 个请求）；<b>太大</b>就起不到保护作用。</td></tr>
+  <tr><td>拒绝还是等待</td><td><b>入口限流</b>（保护自己）：<code>Allow()</code>，超限就返回 429，让客户端退避重试。<b>出口限流</b>（保护下游，比如调用第三方 API）：<code>Wait(ctx)</code>，排队调用，配合超时。</td></tr>
+  <tr><td>限流粒度</td><td>全局一个桶（保护下游）；每个用户/IP/API Key 一个桶（防止滥用）。后者需要一个 <code>map[key]*Limiter</code>，并且要<b>清理不活跃的 key</b>，否则内存会无限增长。</td></tr>
+  <tr><td>单机还是分布式</td><td>单机：<code>rate.Limiter</code>，每个实例限 总量/实例数。精确的全局限流：Redis + Lua 脚本（同样的懒补充算法，只是状态存在 Redis 里），代价是每个请求多一次 RTT。</td></tr>
+  <tr><td>和并发限制的关系</td><td><b>两者都要有。</b>令牌桶限制每秒开始多少个请求，信号量限制同时进行多少个请求。下游变慢时，令牌桶照样放行，但在途请求会不断堆积——只有信号量能挡住这种情况。</td></tr>
+</table>
+
+<div class="note note--arch"><div class="h">几种限流算法对比</div>
+<table class="tbl">
+  <tr><th>算法</th><th>特点</th><th>问题</th></tr>
+  <tr><td>固定窗口计数</td><td>每秒最多 N 个，整秒时清零</td><td>窗口边界上会有 2N 的突发（0.99s 来了 N 个，1.01s 又来 N 个）</td></tr>
+  <tr><td>滑动窗口</td><td>统计最近 1s 内的请求数</td><td>需要记录时间戳，内存占用更大</td></tr>
+  <tr><td>漏桶</td><td>以恒定速率流出，完全平滑</td><td>不允许任何突发，正常的突发流量也会被延迟</td></tr>
+  <tr><td><b>令牌桶</b></td><td>平均速率受控 + 允许有限的突发</td><td><b>工程上最常用</b>，Go 官方提供了实现</td></tr>
+</table>
+</div>
+
+<h2 id="code"><span class="sn">7.3</span>代码实现</h2>
+
+<h3>① 手写令牌桶（Allow + Wait）</h3>
+<script type="text/x-go" data-title="p07/bucket/main.go" data-file="p07/bucket/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Bucket struct {
+	mu     sync.Mutex
+	rate   float64 // tokens per second
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func NewBucket(rate float64, burst int) *Bucket {
+	return &Bucket{rate: rate, burst: float64(burst), tokens: float64(burst), last: time.Now()}
+}
+
+// refill 调用方必须持有 mu
+func (b *Bucket) refill(now time.Time) {
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens = min(b.burst, b.tokens+elapsed*b.rate) // ⚠ 上限是 burst，否则闲置一晚上会攒下几万个令牌
+		b.last = now
+	}
+}
+
+func (b *Bucket) Allow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill(time.Now())
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+// Wait 预约一个令牌，然后在锁外等待
+func (b *Bucket) Wait(ctx context.Context) error {
+	b.mu.Lock()
+	now := time.Now()
+	b.refill(now)
+	b.tokens-- // 💡 先扣（可以扣成负数 = 预约了未来的令牌），这样排队的请求之间是公平的
+	var wait time.Duration
+	if b.tokens < 0 {
+		wait = time.Duration(-b.tokens / b.rate * float64(time.Second))
+	}
+	b.mu.Unlock() // ⚠ 绝对不能持有锁去 sleep，否则其他所有请求都会被卡住
+
+	if wait == 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		b.mu.Lock()
+		b.tokens++ // 归还预约的令牌
+		b.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func main() {
+	b := NewBucket(10, 3) // 10 个/秒，突发 3 个
+	pass := 0
+	for range 10 {
+		if b.Allow() {
+			pass++
+		}
+	}
+	fmt.Println("瞬间 10 个请求，放行:", pass) // 3
+
+	start := time.Now()
+	for range 5 {
+		_ = b.Wait(context.Background())
+	}
+	// 桶已空，5 个令牌需要约 500ms
+	fmt.Println("Wait 5 个耗时约 500ms:", time.Since(start).Round(100*time.Millisecond))
+}
+</script>
+
+<h3>② 官方 rate.Limiter 速查</h3>
+<script type="text/x-go" data-title="golang.org/x/time/rate 常用 API">
+lim := rate.NewLimiter(rate.Limit(100), 20)      // 100 个/秒，突发 20
+lim := rate.NewLimiter(rate.Every(time.Minute), 5) // 每分钟 1 个，突发 5
+
+lim.Allow()                 // 非阻塞：现在能拿到 1 个吗
+lim.AllowN(time.Now(), 10)  // 一次要 10 个（比如按字节数限速）
+err := lim.Wait(ctx)        // 阻塞等待；如果预计等待时间超过 ctx 的 deadline，会立即返回错误
+r := lim.Reserve()          // 预约：r.Delay() 告诉你要等多久，不想等可以 r.Cancel()
+lim.SetLimit(200)           // 运行时动态调整（配合配置中心实现热更新）
+lim.SetBurst(50)
+</script>
+
+<div class="note note--pit"><div class="h">易错点</div>
+<ol>
+  <li><b>补充时没有用 min 限制上限</b>：系统闲置一段时间后，桶里攒了大量令牌，下一个流量高峰会全部放行，限流失效。</li>
+  <li><b>持有锁去 sleep</b>：所有请求被串行化，吞吐量直接崩溃。</li>
+  <li><b>用后台 goroutine + Ticker 补充令牌</b>：每个限流器都需要一个 goroutine，按用户限流时会有几十万个 goroutine；而且 Ticker 的精度也有限。</li>
+  <li><b>按用户限流的 map 从不清理</b>：内存泄漏（爬虫每次换一个 IP）。</li>
+  <li><b>每个请求都 <code>rate.NewLimiter(...)</code></b>：每次都是一个全新的满桶，等于没有限流。限流器必须是长期存在的共享对象。</li>
+  <li><b>用 int 存 tokens</b>：rate 很小（比如每秒 0.5 个）时，<code>elapsed × rate</code> 被截断为 0，桶永远补不上。</li>
+</ol>
+</div>
+
+<h2 id="quiz"><span class="sn">7.4</span>业务填空题</h2>
+
+<!-- ======================= Q1 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q1</span><span class="qt">手写令牌桶：短信验证码接口防刷</span><span class="lv">难度 ★★★ · 检验算法理解</span></div>
+  <p class="biz"><b>业务背景：</b>短信验证码接口被恶意脚本刷了，每条短信要花 5 分钱。要求每个手机号<b>每 60 秒最多 1 条，但允许连续发 2 条</b>（用户第一次没收到，马上点了"重新发送"）。请手写一个令牌桶。为了方便测试，时间通过参数 <code>now</code> 传入（这也是让时间相关代码可测试的常用技巧）。</p>
+  <script type="text/x-go" data-title="p07/q1/main.go" data-file="p07/q1/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Bucket struct {
+	mu     sync.Mutex
+	rate   float64 // 每秒补充的令牌数
+	burst  float64
+	tokens ⟦float64⟧ // ⚠ 不能用 int：rate=1/60 时，每次补充的量都会被截断为 0
+	last   time.Time
+}
+
+func NewBucket(rate float64, burst int, now time.Time) *Bucket {
+	return &Bucket{rate: rate, burst: float64(burst), tokens: ⟦float64(burst)⟧, last: now} // 💡 初始是满桶
+}
+
+func (b *Bucket) AllowAt(now time.Time) bool {
+	b.⟦mu.Lock()⟧
+	defer b.mu.Unlock()
+
+	elapsed := ⟦now.Sub(b.last).Seconds()⟧
+	if elapsed > 0 { // 💡 时钟回拨时 elapsed < 0，不要补充，否则令牌会变少
+		b.tokens = ⟦min(b.burst, b.tokens+elapsed*b.rate)⟧ // ⚠ 封顶 burst
+		b.last = now
+	}
+	if b.tokens ⟦>= 1⟧ {
+		⟦b.tokens--⟧
+		return true
+	}
+	return false
+}
+
+func main() {
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.Local)
+	b := NewBucket(1.0/60, 2, t0) // 每 60 秒 1 个，突发 2 个
+
+	at := func(sec int) bool { return b.AllowAt(t0.Add(time.Duration(sec) * time.Second)) }
+	fmt.Println("0s:", at(0), "| 1s:", at(1), "| 2s:", at(2)) // true true false
+	fmt.Println("30s:", at(30), "| 62s:", at(62))             // false true
+	fmt.Println("一天后连发 3 次:", at(86400), at(86400), at(86400)) // true true false（封顶 burst）
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>float64</code>：令牌数必须用浮点数，才能累积小数。</li>
+      <li><span class="bn">②</span><code>float64(burst)</code>：初始状态是满桶（官方的 rate.Limiter 也是如此）。</li>
+      <li><span class="bn">③</span><code>mu.Lock()</code>：读取、补充、扣减三步必须是原子的。</li>
+      <li><span class="bn">④</span><code>now.Sub(b.last).Seconds()</code>：经过的秒数。</li>
+      <li><span class="bn">⑤</span><code>min(b.burst, b.tokens+elapsed*b.rate)</code>：<b>本题最关键的一空</b>。最后一行的测试验证的就是它：一天之后也只能连发 2 条。Go 1.21 起 min 是内置函数。</li>
+      <li><span class="bn">⑥⑦</span><code>&gt;= 1</code> / <code>b.tokens--</code>：至少要有 1 个完整的令牌。</li>
+    </ol>
+    <p><b>62s 为什么是 true？</b>2s 时 tokens=0（实际上前两次用完后是 0 加上一点点小数）；到 62s 时补充了 60 × (1/60) ≈ 1 个，所以放行。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q2 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q2</span><span class="qt">开放平台：按 API Key 限流的 HTTP 中间件（带过期清理）</span><span class="lv">难度 ★★★★</span></div>
+  <p class="biz"><b>业务背景：</b>开放平台给每个开发者的 API Key 分配 <b>5 QPS、突发 10</b> 的配额，超出就返回 <code>429 Too Many Requests</code>。开发者有几十万个，大部分不活跃，所以<b>限流器 10 分钟没有被使用就要清理掉</b>。用 <code>rate.Limiter</code> 实现。</p>
+  <script type="text/x-go" data-title="p07/q2/main.go" data-file="p07/q2/main.go">
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+type entry struct {
+	lim      *rate.Limiter
+	lastSeen time.Time
+}
+
+type KeyLimiter struct {
+	mu    sync.Mutex
+	m     map[string]*entry
+	r     rate.Limit
+	burst int
+	ttl   time.Duration
+}
+
+func NewKeyLimiter(r rate.Limit, burst int, ttl time.Duration) *KeyLimiter {
+	return &KeyLimiter{m: make(map[string]*entry), r: r, burst: burst, ttl: ttl}
+}
+
+func (k *KeyLimiter) get(key string) *rate.Limiter {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	e, ok := k.m[key]
+	if !ok {
+		e = &entry{lim: ⟦rate.NewLimiter(k.r, k.burst)⟧} // 💡 第一次见到这个 key 才创建
+		⟦k.m[key] = e⟧
+	}
+	e.lastSeen = time.Now()
+	return e.lim
+}
+
+// Cleanup 由后台定时调用，删除长时间不活跃的 key
+func (k *KeyLimiter) Cleanup() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	n := 0
+	for key, e := range k.m {
+		if ⟦time.Since(e.lastSeen) > k.ttl⟧ {
+			⟦delete(k.m, key)⟧ // 💡 在 range 中删除 map 元素在 Go 里是安全的
+			n++
+		}
+	}
+	return n
+}
+
+func (k *KeyLimiter) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-API-Key")
+		if key == "" {
+			http.Error(w, "missing api key", http.StatusUnauthorized)
+			return
+		}
+		if !k.get(key).⟦Allow()⟧ { // 💡 入口限流用 Allow：直接拒绝，不让请求排队占用连接
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "rate limited", ⟦http.StatusTooManyRequests⟧)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	kl := NewKeyLimiter(5, 10, 10*time.Minute)
+	h := kl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	hit := func(key string, n int) (ok, limited int) {
+		for range n {
+			req := httptest.NewRequest("GET", "/v1/ocr", nil)
+			req.Header.Set("X-API-Key", key)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code == 200 {
+				ok++
+			} else if rec.Code == 429 {
+				limited++
+			}
+		}
+		return
+	}
+	ok, lim := hit("dev-A", 15)
+	fmt.Println("dev-A 瞬间 15 次: ok", ok, "429", lim) // ok 10, 429 5
+	ok, lim = hit("dev-B", 3)
+	fmt.Println("dev-B 互不影响: ok", ok, "429", lim) // ok 3
+
+	kl.ttl = 0 // 演示：把 ttl 设为 0，所有 key 都会被清理
+	time.Sleep(time.Millisecond)
+	fmt.Println("清理掉的 key 数:", kl.Cleanup())
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>rate.NewLimiter(k.r, k.burst)</code> / <code>k.m[key] = e</code>：懒创建，并且<b>整个"查找或创建"过程都在锁内</b>。如果只在查找时加锁、创建时不加锁，两个并发请求可能各自创建一个 Limiter，配额就翻倍了。</li>
+      <li><span class="bn">③④</span><code>time.Since(e.lastSeen) &gt; k.ttl</code> / <code>delete(k.m, key)</code>：清理不活跃的 key。生产中可以用 <code>time.Ticker</code> 每分钟调用一次 Cleanup。</li>
+      <li><span class="bn">⑤</span><code>Allow()</code>：rate.Limiter 自身是并发安全的，所以拿到之后不需要加锁就能调用。</li>
+      <li><span class="bn">⑥</span><code>http.StatusTooManyRequests</code>：429，并带上 <code>Retry-After</code> 头告诉客户端多久之后再重试。</li>
+    </ol>
+    <p><b>性能优化：</b>所有请求都要抢同一把 <code>k.mu</code>，在 QPS 很高时会成为瓶颈。可以把 map 按 key 的哈希分成 N 个分片（<b>又是第 03 章的分区思想</b>），每个分片一把锁。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q3 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q3</span><span class="qt">出口限流：调用支付宝对账 API（速率 + 并发双重限制）</span><span class="lv">难度 ★★★★ · 速率 ≠ 并发</span></div>
+  <p class="biz"><b>业务背景：</b>支付宝的对账接口规定：<b>不超过 20 QPS，同一时间不超过 3 个连接</b>。需要拉取 30 个商户的对账单。这是出口调用（保护下游），超限时应该<b>排队等待</b>而不是放弃。请用 <code>rate.Limiter.Wait</code> 控制速率，用 errgroup 的 <code>SetLimit</code> 控制并发。</p>
+  <script type="text/x-go" data-title="p07/q3/main.go" data-file="p07/q3/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
+)
+
+var inflight, peak atomic.Int32
+
+func fetchBill(ctx context.Context, merchant int) error {
+	n := inflight.Add(1)
+	defer inflight.Add(-1)
+	for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+	}
+	select {
+	case <-time.After(20 * time.Millisecond): // 接口耗时
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func FetchAll(ctx context.Context, merchants []int) error {
+	lim := ⟦rate.NewLimiter(20, 1)⟧ // 💡 20 QPS；burst=1 表示严格均匀，不允许突发
+	g, ctx := errgroup.WithContext(ctx)
+	⟦g.SetLimit(3)⟧ // 💡 并发上限：最多 3 个连接
+
+	for _, m := range merchants {
+		g.Go(func() error {
+			if err := ⟦lim.Wait(ctx)⟧; err != nil { // 💡 拿到令牌才发请求；ctx 取消时立刻返回
+				return err
+			}
+			return fetchBill(ctx, m)
+		})
+	}
+	return ⟦g.Wait()⟧
+}
+
+func main() {
+	ms := make([]int, 30)
+	for i := range ms {
+		ms[i] = i
+	}
+	start := time.Now()
+	err := FetchAll(context.Background(), ms)
+	cost := time.Since(start)
+	// 30 个请求 @ 20 QPS ≈ 1.45s（第一个不用等）
+	fmt.Println("err:", err, "| 并发峰值 ≤ 3:", peak.Load() <= 3, "| 耗时 ≥ 1.4s:", cost >= 1400*time.Millisecond)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>rate.NewLimiter(20, 1)</code>：<code>rate.Limit</code> 本质是 float64，可以直接写数字常量。出口限流一般把 burst 设小一点，避免一开始就向对方发出突发请求被对方拉黑。</li>
+      <li><span class="bn">②</span><code>g.SetLimit(3)</code>：信号量。</li>
+      <li><span class="bn">③</span><code>lim.Wait(ctx)</code>：阻塞直到拿到令牌。如果 ctx 带有 deadline，而且预计等待时间会超过 deadline，Wait 会<b>立即返回错误</b>，不会白白等待。</li>
+      <li><span class="bn">④</span><code>g.Wait()</code>。</li>
+    </ol>
+    <p><b>思考：为什么两种限制都需要？</b>假设对方接口突然变慢，从 20ms 变成 2s：只有令牌桶时，每秒仍然放行 20 个，在途请求会堆积到 40 个，远远超过 3 个连接的限制，于是被对方封禁；只有信号量时，接口很快时 3 个并发每秒能发 150 个请求，超过了 20 QPS。<b>速率限制管"每秒开始多少个"，并发限制管"同时有多少个"，两者是独立的两个维度。</b></p>
+    <p><b>顺序上的小细节：</b>这里先拿信号量（g.Go）再拿令牌（Wait），所以等令牌时信号量是被占着的。反过来（先拿令牌再拿信号量）会浪费令牌。当前的顺序是正确的。</p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">7.5</span>本章要点</h2>
+<ul>
+  <li><b>算法：</b><code>tokens = min(burst, tokens + elapsed × rate)</code>，懒补充，不需要后台 goroutine。</li>
+  <li><b>入口用 Allow（返回 429），出口用 Wait(ctx)（排队）。</b></li>
+  <li><b>按 key 限流：</b>在锁内完成"查找或创建"，定期清理，QPS 高时分片。</li>
+  <li><b>速率 ≠ 并发：</b>保护下游时，令牌桶 + 信号量一起使用。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

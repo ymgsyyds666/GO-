@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>09 进阶工具箱 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">ADVANCED TOOLBOX</div>
+  <h1>进阶工具箱：atomic 与内存模型 · -race · 测试 · pprof · 反射</h1>
+  <p>前 8 章解决了"怎么写"，这一章解决"<b>怎么证明写对了、怎么证明写得够快</b>"。每一节都只讲生产中最常用的那 20%，最后附一道小题。学习顺序建议：内存模型（理解"为什么"）→ -race（发现问题）→ 测试（固定正确性）→ pprof（定位性能问题）→ 反射（读懂框架代码）。</p>
+  <div class="meta"><span class="chip c">sync/atomic</span><span class="chip c">go test -race</span><span class="chip c">testing/synctest</span><span class="chip c">pprof</span><span class="chip c">reflect</span></div>
+</header>
+
+<!-- ================================================================== -->
+<h2 id="mm"><span class="sn">9.1</span>内存模型：happens-before 到底是什么</h2>
+<p class="lead">一句话：<b>如果两个 goroutine 访问同一个变量、至少有一个是写操作、而且它们之间没有 happens-before 关系，那就是数据竞争，程序的行为是未定义的。</b></p>
+
+<div class="note note--why"><div class="h">为什么会"看不到"另一个 goroutine 的写入</div>
+<p>CPU 有多级缓存和写缓冲区，编译器和 CPU 都可能<b>重排</b>指令（只要单线程的结果不变）。所以 goroutine A 先写 data 再写 flag，在 goroutine B 看来，完全可能是先看到 flag 再看到 data，甚至永远看不到 flag（编译器可能把它提到循环外，只读一次）。<b>同步原语的作用就是在两个 goroutine 之间建立顺序</b>，告诉编译器和 CPU："这里不能重排，写入必须对对方可见"。</p>
+</div>
+
+<h3>Go 里建立 happens-before 的 6 种方式（必背）</h3>
+<table class="tbl">
+  <tr><th>原语</th><th>规则（A happens-before B，B 就能看到 A 之前的所有写入）</th></tr>
+  <tr><td>go 语句</td><td><code>go f()</code> 之前的写入，在 f 里可见</td></tr>
+  <tr><td>channel</td><td>第 k 次发送 → 第 k 次接收完成；<code>close(ch)</code> → 因为关闭而返回的接收；对于容量为 C 的缓冲 channel，第 k 次接收 → 第 k+C 次发送完成</td></tr>
+  <tr><td>Mutex</td><td>第 n 次 <code>Unlock()</code> → 第 n+1 次 <code>Lock()</code> 返回</td></tr>
+  <tr><td>WaitGroup</td><td><code>Done()</code> → 被它唤醒的 <code>Wait()</code> 返回（所以 Wait 之后可以安全地读取 worker 写入的结果）</td></tr>
+  <tr><td>Once</td><td><code>once.Do(f)</code> 中 f 的返回 → 任何一次 <code>Do</code> 返回</td></tr>
+  <tr><td>atomic</td><td>如果原子操作 B 读到了原子操作 A 写入的值，那么 A → B（Go 的 atomic 是顺序一致的）</td></tr>
+</table>
+
+<script type="text/x-go" data-kind="bad" data-title="经典错误：用普通变量当标志位">
+var data string
+var done bool // ⚠ 普通变量
+
+go func() {
+	data = "hello"
+	done = true
+}()
+for !done { // ⚠ 数据竞争：编译器可以把 done 提到循环外只读一次 → 死循环
+}
+println(data) // ⚠ 即使看到了 done=true，也不保证能看到 data="hello"
+</script>
+<script type="text/x-go" data-kind="good" data-title="正确：用 atomic.Bool 或 channel 建立 happens-before">
+var data string
+var done atomic.Bool
+
+go func() {
+	data = "hello"   // ① 普通写
+	done.Store(true) // ② 原子写：① happens-before ②
+}()
+for !done.Load() { // ③ 原子读到了 ② 写入的 true：② happens-before ③
+	runtime.Gosched()
+}
+println(data) // ④ 一定能看到 "hello"（① → ② → ③ → ④）
+// 更好的写法：直接用 channel，done := make(chan struct{}); close(done); <-done
+</script>
+
+<!-- ================================================================== -->
+<h2 id="atomic"><span class="sn">9.2</span>atomic：什么时候用，怎么用</h2>
+<table class="tbl">
+  <tr><th>类型（Go 1.19+）</th><th>常用方法</th><th>典型用途</th></tr>
+  <tr><td><code>atomic.Int64 / Int32 / Uint64</code></td><td>Add / Load / Store / CompareAndSwap</td><td>计数器、指标（QPS、在途请求数）</td></tr>
+  <tr><td><code>atomic.Bool</code></td><td>Load / Store / CompareAndSwap</td><td>开关、"只执行一次"的标志、是否已关闭</td></tr>
+  <tr><td><code>atomic.Pointer[T]</code></td><td>Load / Store / Swap / CompareAndSwap</td><td><b>配置热更新</b>（Copy-on-Write）、只读快照</td></tr>
+  <tr><td><code>atomic.Value</code></td><td>Load / Store</td><td>旧版本的 Pointer（存 any，每次 Store 的类型必须一致）</td></tr>
+</table>
+
+<div class="note note--arch"><div class="h">选型原则：atomic vs Mutex</div>
+<p><b>atomic 只能保护"一个变量"</b>。只要有"两个变量要一起变"（比如 tokens 和 last），或者"先检查再修改"的逻辑稍复杂一些，就用 Mutex。不要为了性能硬写 CAS 循环——无锁代码非常难写对，而 Mutex 在没有竞争时也只需要大约十几纳秒。</p>
+<p><b>例外：读多写极少的共享对象</b>（配置、路由表、黑名单），用 <code>atomic.Pointer</code> + 写时复制，读操作完全无锁，这是 atomic 在架构层面最有价值的用法。</p>
+</div>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">A1</span><span class="qt">配置热更新：atomic.Pointer + 写时复制</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>业务背景：</b>网关的路由配置每个请求都要读取（每秒几十万次），而配置中心几分钟才推送一次更新。要求：读操作无锁；更新时不能让读者看到"更新了一半"的配置；只有版本号更大的配置才能替换当前配置（防止旧的推送覆盖新的配置），用 CAS 实现。</p>
+  <script type="text/x-go" data-title="p09/atomic/main.go" data-file="p09/atomic/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+type Config struct {
+	Version int
+	Routes  map[string]string // ⚠ 发布之后不允许再修改：只读快照
+}
+
+type Store struct {
+	cur ⟦atomic.Pointer[Config]⟧
+}
+
+func (s *Store) Get() *Config { return s.cur.⟦Load()⟧ } // 💡 读操作：一次原子读取，没有锁
+
+// Update 只接受更新的版本。并发推送时用 CAS 保证不会出现"旧版本覆盖新版本"
+func (s *Store) Update(next *Config) bool {
+	for {
+		old := s.cur.Load()
+		if old != nil && next.Version <= old.Version {
+			return false
+		}
+		if s.cur.⟦CompareAndSwap(old, next)⟧ { // 💡 只有在 cur 仍然是 old 时才替换
+			return true
+		}
+		// CAS 失败：说明在这期间别人更新过了，重新读取后再比较一次
+	}
+}
+
+// WithRoute 写时复制：基于当前配置生成一个新版本，绝不修改旧对象
+func WithRoute(old *Config, path, upstream string) *Config {
+	routes := make(map[string]string, len(old.Routes)+1)
+	for k, v := range old.Routes {
+		⟦routes[k] = v⟧ // 💡 深拷贝 map：旧对象可能正在被成千上万个读者使用
+	}
+	routes[path] = upstream
+	return &Config{Version: ⟦old.Version + 1⟧, Routes: routes}
+}
+
+func main() {
+	var s Store
+	s.Update(&Config{Version: 1, Routes: map[string]string{"/api": "svc-a"}})
+
+	var wg sync.WaitGroup
+	var reads atomic.Int64
+	for range 8 { // 读者
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10000 {
+				c := s.Get()
+				_ = c.Routes["/api"] // 💡 拿到的是一个完整的快照
+				reads.Add(1)
+			}
+		}()
+	}
+	// 并发推送多个版本（乱序到达）
+	for _, v := range []int{5, 3, 4, 2} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Update(&Config{Version: v, Routes: map[string]string{"/api": fmt.Sprint("svc-v", v)}})
+		}()
+	}
+	wg.Wait()
+	s.Update(WithRoute(s.Get(), "/pay", "svc-pay"))
+	c := s.Get()
+	fmt.Println("version:", c.Version, "routes:", len(c.Routes), "reads:", reads.Load()) // version: 6 routes: 2
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>atomic.Pointer[Config]</code>：泛型版本，类型安全，零值可用（Load 返回 nil）。</li>
+      <li><span class="bn">②</span><code>Load()</code>：读操作无锁。原子读取指针，拿到的是某一个完整版本的配置。</li>
+      <li><span class="bn">③</span><code>CompareAndSwap(old, next)</code>：比较的是<b>指针是否相同</b>。CAS 循环的标准写法：读取 → 判断 → CAS → 失败就重试。</li>
+      <li><span class="bn">④</span><code>routes[k] = v</code>：写时复制的核心——<b>永远不修改已经发布的对象</b>。如果直接 <code>old.Routes[path] = upstream</code>，就会和并发的读者产生 map 读写冲突，Go 运行时会直接报 <code>fatal error: concurrent map read and map write</code>（这个错误无法被 recover）。</li>
+      <li><span class="bn">⑤</span><code>old.Version + 1</code>：生成新版本。</li>
+    </ol>
+    <p>不管 5、3、4、2 以什么顺序到达，最终都是 version 5（加上 WithRoute 之后是 6）。</p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="race"><span class="sn">9.3</span>数据竞争检测：-race</h2>
+<p class="lead">race detector 在运行时记录每一次内存访问和每一个同步事件，一旦发现两次没有 happens-before 关系的冲突访问，就会报告。它<b>只能发现实际执行到的竞争</b>，所以要配合覆盖率高的测试一起使用。</p>
+
+<script type="text/x-go" data-lang="bash" data-title="使用方法">
+# 最常用：测试时开启（CI 中必须开）
+$ go test -race ./...
+# 运行程序时开启（预发环境做压测时使用，CPU 约 2~20 倍、内存约 5~10 倍开销）
+$ go run -race ./cmd/server
+$ go build -race -o server_race ./cmd/server
+# ⚠ Windows 上 -race 需要 cgo：安装 gcc（如 MSYS2/mingw-w64）并设置 CGO_ENABLED=1
+# 如果你在 Windows 上没装 gcc，可以在 WSL 或 Linux 容器里运行
+</script>
+
+<h4>怎么读一份 race 报告（示例）</h4>
+<pre class="diagram">
+==================
+WARNING: DATA RACE
+Write at 0x00c000014098 by goroutine 8:        ← ① 谁在写、写的是哪里
+  main.(*Counter).Inc()
+      /app/counter.go:12 +0x44                  ← 写操作所在的代码行
+Previous read at 0x00c000014098 by goroutine 7: ← ② 与之冲突的上一次访问
+  main.(*Counter).Get()
+      /app/counter.go:16 +0x3a
+Goroutine 8 (running) created at:               ← ③ 这两个 goroutine 分别是在哪里创建的
+  main.main()
+      /app/main.go:20 +0x8c
+==================
+修复思路：找到这两处访问 → 判断它们共享的是什么 → 用 Mutex / atomic / channel 建立 happens-before
+</pre>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">R1</span><span class="qt">找出并修复竞争：在线人数统计</span><span class="lv">难度 ★★☆</span></div>
+  <p class="biz"><b>业务背景：</b>下面的代码在 <code>-race</code> 下会报告 <b>3 处</b>竞争：计数器 <code>++</code>、map 写入、slice append。请用最合适的方式修复它们（计数用 atomic，map 和 slice 用同一把 Mutex 保护）。</p>
+  <script type="text/x-go" data-title="p09/race/main.go" data-file="p09/race/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+type Online struct {
+	total  ⟦atomic.Int64⟧ // ❌ 原来是 int64，total++ 不是原子操作（读取-修改-写入三步）
+	mu     ⟦sync.Mutex⟧
+	byRoom map[string]int // 由 mu 保护
+	events []string       // 由 mu 保护
+}
+
+func (o *Online) Join(room, user string) {
+	o.total.⟦Add(1)⟧
+
+	o.⟦mu.Lock()⟧
+	defer o.mu.Unlock()
+	o.byRoom[room]++                          // ❌ 原来没加锁：并发写 map 会直接 fatal error
+	o.events = append(o.events, user+"→"+room) // ❌ 原来没加锁：并发 append 会丢数据
+}
+
+func (o *Online) Snapshot() (int64, int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.total.⟦Load()⟧, len(o.events)
+}
+
+func main() {
+	o := &Online{byRoom: map[string]int{}}
+	var wg sync.WaitGroup
+	for i := range 1000 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			o.Join(fmt.Sprint("room-", i%5), fmt.Sprint("u", i))
+		}()
+	}
+	wg.Wait()
+	t, e := o.Snapshot()
+	fmt.Println("total:", t, "events:", e, "room-0:", o.byRoom["room-0"]) // 1000 1000 200
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①③⑤</span><code>atomic.Int64</code> / <code>Add(1)</code> / <code>Load()</code>：单个计数器用 atomic 最合适。</li>
+      <li><span class="bn">②④</span><code>sync.Mutex</code> / <code>mu.Lock()</code>：map 和 slice 要一起保持一致，用同一把锁。</li>
+    </ol>
+    <p><b>注意三种竞争的严重程度不同：</b>int 的 ++ 会悄悄丢失计数；slice append 会悄悄丢数据，甚至读到"长度对了、内容是空"的切片；<b>map 并发写会让运行时直接 <code>fatal error</code>，进程退出，而且无法 recover</b>。所以 map 是线上最常见的"并发崩溃"来源。</p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="test"><span class="sn">9.4</span>并发代码的测试</h2>
+<p class="lead">并发测试的难点在于：<b>时间不确定</b>（sleep 太短会偶尔失败，太长又会让测试很慢）和<b>失败路径难以触发</b>（超时、取消）。Go 1.25 正式发布的 <code>testing/synctest</code> 通过"虚拟时间"解决了第一个问题。</p>
+
+<table class="tbl">
+  <tr><th>技巧</th><th>做法</th></tr>
+  <tr><td>表驱动测试</td><td><code>tests := []struct{name string; ...}{}</code> + <code>t.Run(tt.name, ...)</code>，一个函数覆盖成功、出错、超时、取消等各种情况</td></tr>
+  <tr><td>依赖注入</td><td>把下游依赖定义成函数或接口字段（就像前面所有题目里的 <code>Deps</code>、<code>Fetcher</code>），测试时替换成可控的假实现</td></tr>
+  <tr><td>虚拟时间（synctest）</td><td>在 <code>synctest.Test</code> 的"气泡"里，<code>time.Sleep</code>/<code>time.After</code>/定时器使用的是假时钟：当气泡内所有 goroutine 都阻塞时，时间立即跳到下一个定时器触发的时刻。<b>测试 10 秒的超时，实际只需要几微秒</b>。</td></tr>
+  <tr><td>泄漏检测</td><td>synctest 在气泡结束时，如果还有 goroutine 处于阻塞状态，会报错（相当于自带泄漏检测）。也可以使用 <code>go.uber.org/goleak</code>。</td></tr>
+  <tr><td>Benchmark</td><td><code>func BenchmarkX(b *testing.B) { for b.Loop() { ... } }</code>（Go 1.24+ 推荐的 <code>b.Loop</code> 写法），用 <code>b.RunParallel</code> 测试并发场景下的性能</td></tr>
+</table>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">T1</span><span class="qt">用 synctest 测试令牌桶和超时逻辑</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>任务：</b>为第 07 章的令牌桶写测试。用表驱动测试验证 Allow 的行为；用 synctest 验证"等待 1 秒后会补充令牌"，以及"Wait 在 ctx 超时时返回错误"，而<b>测试本身不需要真的等待</b>。运行：<code>go test ./p09/synctest -v</code></p>
+  <script type="text/x-go" data-title="p09/synctest/bucket.go" data-file="p09/synctest/bucket.go">
+package bucket
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type Bucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func New(rate float64, burst int) *Bucket {
+	return &Bucket{rate: rate, burst: float64(burst), tokens: float64(burst), last: time.Now()}
+}
+
+func (b *Bucket) refill() {
+	now := time.Now()
+	if el := now.Sub(b.last).Seconds(); el > 0 {
+		b.tokens = min(b.burst, b.tokens+el*b.rate)
+		b.last = now
+	}
+}
+
+func (b *Bucket) Allow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refill()
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+func (b *Bucket) Wait(ctx context.Context) error {
+	for {
+		if b.Allow() {
+			return nil
+		}
+		select {
+		case <-time.After(time.Duration(float64(time.Second) / b.rate)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+  </script>
+  <script type="text/x-go" data-title="p09/synctest/bucket_test.go" data-file="p09/synctest/bucket_test.go">
+package bucket
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestAllowBurst(t *testing.T) {
+	tests := []struct {
+		name  string
+		rate  float64
+		burst int
+		calls int
+		want  int // 期望放行的次数
+	}{
+		{"突发内全部放行", 10, 5, 5, 5},
+		{"超过突发被拒绝", 10, 5, 8, 5},
+		{"burst=1", 10, 1, 3, 1},
+	}
+	for _, tt := range tests {
+		⟦t.Run⟧(tt.name, func(t *testing.T) {
+			b := New(tt.rate, tt.burst)
+			got := 0
+			for range tt.calls {
+				if b.Allow() {
+					got++
+				}
+			}
+			if got != tt.want {
+				t.⟦Errorf⟧("got %d, want %d", got, tt.want) // 💡 Errorf 记录失败后继续执行；Fatalf 会立即终止当前测试
+			}
+		})
+	}
+}
+
+func TestRefillWithFakeClock(t *testing.T) {
+	⟦synctest.Test⟧(t, func(t *testing.T) { // 💡 气泡内的 time.Now / Sleep 都使用假时钟
+		b := New(1, 1) // 每秒 1 个
+		if !b.Allow() {
+			t.Fatal("first should pass")
+		}
+		if b.Allow() {
+			t.Fatal("second should be limited")
+		}
+		⟦time.Sleep(time.Second)⟧ // 💡 虚拟时间：瞬间"过去"1 秒
+		if !b.Allow() {
+			t.Fatal("should refill after 1s")
+		}
+	})
+}
+
+func TestWaitTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := New(0.1, 1) // 每 10 秒 1 个
+		b.Allow()        // 用掉唯一的令牌
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		err := b.Wait(ctx)
+		if !errors.Is(err, ⟦context.DeadlineExceeded⟧) {
+			t.Fatalf("want deadline exceeded, got %v", err)
+		}
+		if d := time.Since(start); d != 3*time.Second { // 💡 假时钟是精确的，可以直接用 == 比较
+			t.Fatalf("waited %v", d)
+		}
+	})
+}
+
+func BenchmarkAllowParallel(b *testing.B) {
+	bk := New(1e9, 1e9)
+	b.⟦RunParallel⟧(func(pb *testing.PB) { // 💡 多个 goroutine 并发调用，测出锁竞争下的性能
+		for pb.Next() {
+			bk.Allow()
+		}
+	})
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>t.Run</code>：子测试。可以用 <code>go test -run 'TestAllowBurst/burst=1'</code> 只运行其中一个用例。</li>
+      <li><span class="bn">②</span><code>Errorf</code>：记录失败并继续执行。</li>
+      <li><span class="bn">③</span><code>synctest.Test</code>：Go 1.25 正式 API（1.24 时是实验性的 <code>synctest.Run</code>）。</li>
+      <li><span class="bn">④</span><code>time.Sleep(time.Second)</code>：在气泡里，这一行几乎不花真实时间。</li>
+      <li><span class="bn">⑤</span><code>context.DeadlineExceeded</code>：超时时返回的错误。<code>t.Context()</code> 是 Go 1.24 新增的方法，测试结束时会自动取消。</li>
+      <li><span class="bn">⑥</span><code>RunParallel</code>：运行 <code>go test -bench . -benchmem ./p09/synctest</code> 查看结果。</li>
+    </ol>
+    <p><b>这几个测试实际运行时间加起来不到 10ms</b>，而如果用真实时间，TestWaitTimeout 就需要 3 秒。在有很多超时、重试、退避逻辑的项目里，synctest 可以把测试时间从几分钟缩短到几秒钟。</p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="pprof"><span class="sn">9.5</span>性能工程：pprof</h2>
+<p class="lead">性能优化的第一原则：<b>先测量，再优化</b>。凭感觉优化，十次有八次优化的不是瓶颈。pprof 能告诉你 CPU 时间花在哪里、内存是在哪里分配的、goroutine 卡在哪里、锁在哪里竞争。</p>
+
+<table class="tbl">
+  <tr><th>Profile</th><th>回答的问题</th><th>并发场景下的典型发现</th></tr>
+  <tr><td>cpu</td><td>CPU 时间花在哪些函数上</td><td>JSON 序列化、正则表达式、加锁解锁本身</td></tr>
+  <tr><td>heap / allocs</td><td>内存在哪里分配、哪里一直没有释放</td><td>Batch 的 buf、无界缓存、按 key 存储的 map 从不清理</td></tr>
+  <tr><td><b>goroutine</b></td><td>现在有多少 goroutine，都阻塞在哪一行</td><td><b>goroutine 泄漏</b>：成千上万个 goroutine 卡在同一个 <code>chan send</code> 上</td></tr>
+  <tr><td>block</td><td>goroutine 在 channel/select 上阻塞了多久</td><td>流水线的瓶颈段（上游都在等它）</td></tr>
+  <tr><td>mutex</td><td>锁竞争在哪里</td><td>全局 map 的锁、全局限流器的锁 → 改成分片</td></tr>
+</table>
+
+<script type="text/x-go" data-lang="bash" data-title="最常用的命令">
+# 1) 服务中开启（只需导入，生产环境要放在内网端口上）
+#    import _ "net/http/pprof"
+#    go http.ListenAndServe("127.0.0.1:6060", nil)
+
+# 2) 采集 30 秒 CPU profile，并打开 Web 界面（火焰图：View → Flame Graph）
+$ go tool pprof -http=:8081 "http://127.0.0.1:6060/debug/pprof/profile?seconds=30"
+
+# 3) 排查 goroutine 泄漏：debug=1 会把相同堆栈的 goroutine 合并显示，并给出数量
+$ curl "http://127.0.0.1:6060/debug/pprof/goroutine?debug=1" | head -50
+
+# 4) 内存：inuse_space 看当前占用，alloc_space 看累计分配（GC 压力）
+$ go tool pprof -sample_index=alloc_space http://127.0.0.1:6060/debug/pprof/heap
+
+# 5) 基于 Benchmark 的 profile（最适合本地优化）
+$ go test -bench=BenchmarkAllowParallel -benchmem -cpuprofile cpu.out -mutexprofile mu.out ./p09/synctest
+$ go tool pprof -top cpu.out
+
+# 6) 对比优化前后的效果（golang.org/x/perf/cmd/benchstat）
+$ go test -bench=. -count=10 > old.txt   # 修改代码后再生成 new.txt
+$ benchstat old.txt new.txt
+</script>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">P1</span><span class="qt">用 goroutine profile 定位泄漏</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>场景：</b>线上服务的内存每天上涨 200MB，监控显示 goroutine 数量从 2000 涨到了 40 万。下面的程序复现了这个问题：开启 pprof 后，<b>不需要外部工具</b>，直接在代码里调用 <code>pprof.Lookup("goroutine")</code> 打印泄漏的堆栈。补全代码，并根据输出找出泄漏发生在哪一行。</p>
+  <script type="text/x-go" data-title="p09/pprof/main.go" data-file="p09/pprof/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+// 有泄漏的版本：First 模式中结果 channel 没有缓冲
+func queryLeaky(ctx context.Context) string {
+	ch := make(chan string) // ❌ 这就是泄漏的原因
+	for _, d := range []time.Duration{1, 5, 9} {
+		go func() {
+			time.Sleep(d * time.Millisecond)
+			ch <- "ok" // 输掉比赛的 goroutine 永远阻塞在这里
+		}()
+	}
+	return <-ch
+}
+
+func main() {
+	before := ⟦runtime.NumGoroutine()⟧
+	for range 100 {
+		queryLeaky(context.Background())
+	}
+	time.Sleep(20 * time.Millisecond) // 等失败者都执行到 ch <- 这一行
+	after := runtime.NumGoroutine()
+	fmt.Printf("goroutine: %d → %d（泄漏约 %d 个）\n", before, after, after-before)
+
+	// 打印 goroutine profile：debug=1 会按相同的堆栈分组，并显示每组的数量
+	var sb strings.Builder
+	_ = pprof.⟦Lookup("goroutine")⟧.WriteTo(&sb, ⟦1⟧)
+	for _, line := range strings.Split(sb.String(), "\n") {
+		if strings.Contains(line, "main.queryLeaky") || strings.HasPrefix(line, "200 @") {
+			fmt.Println(strings.TrimSpace(line))
+		}
+	}
+	_ = os.Stdout.Sync()
+	// 💡 修复方法：ch := make(chan string, 3)（缓冲 = 参赛者数量），见第 04 章
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>runtime.NumGoroutine()</code>：最简单的泄漏监控指标，建议作为 Prometheus 指标暴露出来，并设置告警。</li>
+      <li><span class="bn">②</span><code>Lookup("goroutine")</code>：内置的 profile 名称还有 heap、allocs、block、mutex、threadcreate。</li>
+      <li><span class="bn">③</span><code>1</code>：debug=1 按堆栈聚合（输出中 <code>200 @ ...</code> 表示有 200 个 goroutine 的堆栈完全相同）；debug=2 会逐个打印每个 goroutine 的完整堆栈，并显示它已经阻塞了多少分钟。</li>
+    </ol>
+    <p>输出会显示大约 200 个 goroutine（100 次调用 × 2 个失败者）都卡在 <code>main.queryLeaky.func1</code> 的 <code>ch &lt;- "ok"</code> 那一行。<b>线上排查的套路：</b>看 goroutine profile 中数量最多的那组堆栈 → 找到它阻塞的那一行 → 一般都是"发送没有接收方"或者"接收没有发送方/没有关闭"。</p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="reflect"><span class="sn">9.6</span>反射：读懂框架，谨慎在业务中使用</h2>
+<p class="lead">JSON 编解码、ORM（gorm）、参数校验（validator）、依赖注入框架，底层都是反射。你不一定要在业务代码中写反射，但<b>必须能看懂</b>，并且知道它的代价。</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">reflect 的两个核心对象</div>
+  <div><span class="lb">reflect.Type（类型信息，只读）</span><br>t := reflect.TypeOf(x)<br>t.Kind()&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// Struct / Ptr / Slice / Map ...</i><br>t.NumField(), t.Field(i)<br>t.Field(i).Tag.Get("json")</div>
+  <div><span class="lb">reflect.Value（值，可读写）</span><br>v := reflect.ValueOf(&x).Elem() <i>// 要修改值，必须传指针再取 Elem</i><br>v.Field(i).CanSet()<br>v.Field(i).SetString("..."), SetInt(...)</div>
+  <div class="inv">三定律：① 接口值 → 反射对象 ② 反射对象 → 接口值（v.Interface()）③ 要修改反射对象，它必须是可寻址的（CanSet）</div>
+</div>
+<div class="note note--arch" style="margin-top:14px"><div class="h">反射和并发的交集：元数据缓存</div>
+<p>反射解析一个结构体的字段和 tag 大约需要几微秒，比直接访问字段慢 10～100 倍。框架的通用做法是：<b>每种类型只解析一次，把结果缓存到 <code>sync.Map</code> 里</b>（encoding/json 就是这么做的）。</p>
+<p>为什么用 sync.Map？因为它的访问模式是"<b>写一次、读无数次，key 只增不减</b>"——这正是 sync.Map 最适合的场景（官方文档说明它适合两种情况：key 只写一次但读很多次；多个 goroutine 读写互不相交的 key）。</p>
+</div>
+</div>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">F1</span><span class="qt">写一个简化版的参数校验器（struct tag + 元数据缓存）</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>任务：</b>实现 <code>Validate(v any) error</code>，支持 <code>validate:"required"</code> 和 <code>validate:"max=N"</code>（字符串长度或数字大小）两条规则。每种类型的字段规则只解析一次，并缓存在 <code>sync.Map</code> 中（HTTP 服务中会被并发调用）。</p>
+  <script type="text/x-go" data-title="p09/reflect/main.go" data-file="p09/reflect/main.go">
+package main
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+type rule struct {
+	index    int
+	name     string
+	required bool
+	max      int // -1 表示不限制
+}
+
+var cache ⟦sync.Map⟧ // reflect.Type → []rule
+
+func rulesOf(t reflect.Type) []rule {
+	if r, ok := cache.⟦Load(t)⟧; ok {
+		return r.([]rule) // 💡 快速路径：同一种类型第二次就不再解析了
+	}
+	var rs []rule
+	for i := range t.⟦NumField()⟧ {
+		f := t.Field(i)
+		tag := f.Tag.⟦Get("validate")⟧
+		if tag == "" {
+			continue
+		}
+		r := rule{index: i, name: f.Name, max: -1}
+		for _, part := range strings.Split(tag, ",") {
+			switch {
+			case part == "required":
+				r.required = true
+			case strings.HasPrefix(part, "max="):
+				r.max, _ = strconv.Atoi(strings.TrimPrefix(part, "max="))
+			}
+		}
+		rs = append(rs, r)
+	}
+	actual, _ := cache.⟦LoadOrStore(t, rs)⟧ // 💡 并发首次解析时，以先存进去的那份为准
+	return actual.([]rule)
+}
+
+func Validate(v any) error {
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == ⟦reflect.Pointer⟧ {
+		rv = rv.⟦Elem()⟧ // 💡 允许传入 *T
+	}
+	if rv.Kind() != reflect.Struct {
+		return errors.New("validate: want struct")
+	}
+	var errs []error
+	for _, r := range rulesOf(rv.Type()) {
+		fv := rv.Field(r.index)
+		if r.required && fv.⟦IsZero()⟧ {
+			errs = append(errs, fmt.Errorf("%s is required", r.name))
+			continue
+		}
+		if r.max < 0 {
+			continue
+		}
+		switch fv.Kind() {
+		case reflect.String:
+			if n := len([]rune(fv.String())); n > r.max { // 💡 按字符数而不是字节数（中文）
+				errs = append(errs, fmt.Errorf("%s length %d > %d", r.name, n, r.max))
+			}
+		case reflect.Int, reflect.Int64:
+			if fv.⟦Int()⟧ > int64(r.max) {
+				errs = append(errs, fmt.Errorf("%s %d > %d", r.name, fv.Int(), r.max))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type CreateOrderReq struct {
+	UserID  int64  `validate:"required"`
+	Remark  string `validate:"max=10"`
+	Count   int    `validate:"required,max=99"`
+	Channel string
+}
+
+func main() {
+	fmt.Println("ok:", Validate(CreateOrderReq{UserID: 1, Count: 2, Remark: "尽快发货"}))
+	fmt.Println(Validate(&CreateOrderReq{Count: 120, Remark: "这是一条非常非常长的备注信息"}))
+
+	var wg sync.WaitGroup // 并发调用：sync.Map 保证缓存是安全的
+	for range 100 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = Validate(CreateOrderReq{UserID: 1, Count: 1}) }()
+	}
+	wg.Wait()
+	n := 0
+	cache.Range(func(k, v any) bool { n++; return true })
+	fmt.Println("缓存的类型数:", n)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>sync.Map</code> / <code>Load(t)</code>：<code>reflect.Type</code> 可以作为 map 的 key（它是可比较的接口值）。</li>
+      <li><span class="bn">③④</span><code>NumField()</code> / <code>Get("validate")</code>：遍历字段并读取 tag。</li>
+      <li><span class="bn">⑤</span><code>LoadOrStore(t, rs)</code>：多个 goroutine 同时第一次解析时，大家都会算一遍，但最终只有一份会被保存下来，所有人都使用它。这里重复计算是无害的，所以不需要 singleflight。</li>
+      <li><span class="bn">⑥⑦</span><code>reflect.Pointer</code> / <code>Elem()</code>：<code>reflect.Ptr</code> 是旧名称，Go 1.18 起推荐使用 Pointer。</li>
+      <li><span class="bn">⑧</span><code>IsZero()</code>：判断是否为零值（0、""、nil 等）。</li>
+      <li><span class="bn">⑨</span><code>Int()</code>：对所有有符号整数类型都返回 int64。</li>
+    </ol>
+    <p><b>反射的使用建议：</b>业务代码优先使用泛型和接口；只有在编写"处理任意类型"的基础库时才使用反射，而且一定要缓存元数据。另外，反射访问不会改变并发安全性——通过反射修改一个被多个 goroutine 共享的结构体，照样是数据竞争。</p>
+  </div></details>
+</div>
+
+<h2 id="next"><span class="sn">9.7</span>结业：接下来怎么练</h2>
+<ol>
+  <li><b>默写一遍：</b>把 7 个模式的"教学版"代码各写一遍，每个不超过 10 分钟。</li>
+  <li><b>给第 08 章的 4 个案例写测试：</b>用 synctest 覆盖超时、取消、出错等路径，并在 Linux/WSL 上用 <code>-race</code> 运行。</li>
+  <li><b>读源码：</b><code>x/sync/errgroup</code>（150 行）、<code>x/sync/singleflight</code>（200 行）、<code>x/time/rate</code>（400 行）。读完之后你会发现，它们用的正是你在这里学到的这些写法。</li>
+  <li><b>做一个综合项目：</b>把第 08 章案例一做成一个真正的 HTTP 服务，接入 pprof，用 <code>hey</code> 或 <code>wrk</code> 压测，观察 goroutine 数量和火焰图，找出瓶颈并优化，用 benchstat 证明优化的效果。</li>
+</ol>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

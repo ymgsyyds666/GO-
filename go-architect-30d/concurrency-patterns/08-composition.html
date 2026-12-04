@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>08 组合实战 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">COMPOSITION · PRODUCTION CASES</div>
+  <h1>组合实战：真实系统里，模式从来不是单独出现的</h1>
+  <p>生产代码中很少有"只用一个模式"的情况。一个商品详情接口，往往同时用到<b>令牌桶</b>（入口限流）、<b>Singleflight</b>（防击穿）、<b>Errgroup</b>（并行编排）、<b>First</b>（多副本竞速）。这一章先讲<b>组合的方法论</b>，再通过 4 个生产案例，练习怎样把模式拼在一起，以及拼接处最容易出现的 bug。</p>
+  <div class="meta"><span class="chip c">分层组合</span><span class="chip c">接口契约</span><span class="chip">BFF 聚合 · ETL 导入 · 爬虫 · 通知中心</span></div>
+</header>
+
+<h2 id="method"><span class="sn">8.1</span>组合方法论：四层模型</h2>
+<p class="lead">把一个请求的处理过程按"离用户的远近"分成四层，每一层都有对应的模式。设计时从外向内逐层考虑，基本不会遗漏。</p>
+
+<pre class="diagram">
+  请求 ─▶ ┌────────────────────────────────────────────────────────────────────┐
+         │ L1 准入层   「要不要处理」       Token Bucket（Allow → 429）            │  保护自己
+         ├────────────────────────────────────────────────────────────────────┤
+         │ L2 去重层   「是否已经有人在处理」 Singleflight（同一 key 只查一次）       │  保护存储
+         ├────────────────────────────────────────────────────────────────────┤
+         │ L3 编排层   「怎样并行、怎样处理失败」                                    │
+         │            Errgroup（fail-fast）/ best-effort / First（竞速、对冲）       │  控制延迟
+         ├────────────────────────────────────────────────────────────────────┤
+         │ L4 执行层   「怎样高效地处理一批数据」                                    │
+         │            Worker Pool / Pipeline / Fan-out·Fan-in                      │  控制吞吐
+         │            ＋ 出口限流：Token Bucket（Wait）+ 信号量                       │  保护下游
+         └────────────────────────────────────────────────────────────────────┘
+  贯穿所有层：context（取消、超时） · recover（panic 隔离） · atomic 指标（可观测性）
+</pre>
+
+<h3>组合时的 5 条接口契约</h3>
+<p>模式之间能可靠地拼在一起，是因为它们都遵守同样的约定。<b>拼接处出 bug，几乎都是因为某一方违反了其中一条。</b></p>
+<table class="tbl">
+  <tr><th>#</th><th>契约</th><th>违反后的后果</th></tr>
+  <tr><td>C1</td><td><b>所有阻塞操作都接收 ctx</b>：函数签名统一为 <code>func(ctx, ...) (T, error)</code></td><td>上层的超时和取消传不下去，goroutine 泄漏，Wait 一直阻塞</td></tr>
+  <tr><td>C2</td><td><b>channel 只由拥有者关闭</b>，对外只暴露 <code>&lt;-chan</code></td><td>panic: send on closed channel / close of closed channel</td></tr>
+  <tr><td>C3</td><td><b>超时从外向内越来越短</b>：入口 1s > 编排 800ms > 单个依赖 300ms</td><td>内层超时比外层还长，等于没有设置；外层先超时，内层还在空转</td></tr>
+  <tr><td>C4</td><td><b>共享结果是只读的</b>（singleflight 的返回值、缓存中的对象）</td><td>一个请求修改了数据，其他请求读到的也变了；数据竞争</td></tr>
+  <tr><td>C5</td><td><b>明确每个依赖的错误级别</b>：必需（失败则整体失败）还是可选（失败则降级）</td><td>一个非核心服务挂了，导致整个页面打不开</td></tr>
+</table>
+
+<h3>拼接处的经典 bug 清单</h3>
+<table class="tbl">
+  <tr><th>组合</th><th>bug</th><th>正确做法</th></tr>
+  <tr><td>Singleflight + 调用方 ctx</td><td>Leader 的请求被取消，所有 Follower 一起失败</td><td>fn 内部使用 <code>WithoutCancel</code> + 独立超时</td></tr>
+  <tr><td>Errgroup + 可选依赖</td><td>可选依赖返回 err → 整组被取消</td><td>可选依赖返回 nil，把错误记录到其他地方</td></tr>
+  <tr><td>Errgroup + Pipeline</td><td>stage 用的是外层 ctx，出错后其他 stage 不会退出</td><td><code>g, ctx := errgroup.WithContext(ctx)</code>，用同名变量覆盖</td></tr>
+  <tr><td>Fan-out + Pipeline</td><td>多个 worker 共同写一个 out，其中某个 worker 自己关闭了 out</td><td>单独一个协调者：wg.Wait() 后 close(out)</td></tr>
+  <tr><td>Token Bucket + Worker Pool</td><td>只限制速率，下游变慢时在途请求越来越多</td><td>worker 数（并发数）和令牌桶（速率）两个维度同时控制</td></tr>
+  <tr><td>First + 写操作</td><td>扣款、发短信被执行多次</td><td>写操作只能顺序故障转移（失败才换下一个），而且要带幂等键</td></tr>
+</table>
+
+<!-- ================================================================== -->
+<h2 id="case1"><span class="sn">8.2</span>案例一：电商商品详情页 BFF 聚合接口</h2>
+<p class="lead">组合：<b>Token Bucket（L1）+ Singleflight（L2）+ Errgroup + First（L3）</b></p>
+
+<pre class="diagram">
+  GET /item/42
+     │
+     ▼ L1 lim.Allow()? ── 否 ──▶ 429
+     │
+     ▼ L3 errgroup，整体超时 200ms
+     ├── 商品基础信息 ── L2 singleflight("product:42") ──▶ DB      [必需]
+     ├── 价格        ── First(price-r0, price-r1)       ──▶ 价格服务 [必需]
+     ├── 库存        ──────────────────────────────────▶ 库存服务 [必需]
+     └── 评论        ── 单独超时 50ms                    ──▶ 评论服务 [可选：失败则降级]
+     │
+     ▼ g.Wait() → 必需依赖都成功 → 200（Degraded 字段标记降级的模块）
+</pre>
+
+<div class="note note--arch"><div class="h">设计决策</div>
+<ul>
+  <li><b>为什么商品信息用 singleflight？</b>热门商品的详情页 QPS 可以达到几万，缓存过期的那一刻会击穿到 DB。</li>
+  <li><b>为什么价格用 First？</b>价格服务有两个只读副本，P99 偶尔会很高；价格查询是幂等的，可以竞速。</li>
+  <li><b>为什么评论单独设 50ms 超时？</b>可选依赖不应该拖慢整个页面。如果评论也用整体的 200ms，它一慢，页面就要等 200ms。</li>
+  <li><b>为什么各个 goroutine 写 Detail 的不同字段不需要加锁？</b>结构体的不同字段是不同的内存位置，并发写不同的字段不构成数据竞争；<code>g.Wait()</code> 之后再读，保证了可见性。</li>
+</ul>
+</div>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">C1</span><span class="qt">商品详情聚合服务</span><span class="lv">难度 ★★★★ · 4 个模式组合</span></div>
+  <p class="biz"><b>要求：</b>按照上面的架构图补全代码。注意：必需依赖失败时整个请求失败；评论失败只降级；Leader 请求的取消不能影响其他请求；入口超限返回 429。</p>
+  <script type="text/x-go" data-title="p08/c1/main.go" data-file="p08/c1/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
+)
+
+type Product struct {
+	ID    int
+	Title string
+}
+
+type Detail struct {
+	Product  *Product
+	Price    int64
+	Stock    int
+	Reviews  []string
+	Degraded []string
+}
+
+type Deps struct {
+	LoadProduct   func(ctx context.Context, id int) (*Product, error)
+	PriceReplicas []func(ctx context.Context, id int) (int64, error)
+	Stock         func(ctx context.Context, id int) (int, error)
+	Reviews       func(ctx context.Context, id int) ([]string, error)
+}
+
+type Service struct {
+	deps Deps
+	lim  *rate.Limiter
+	sf   singleflight.Group
+}
+
+// ---------- L3: First（来自第 04 章）----------
+func first[T any](ctx context.Context, id int, fns []func(context.Context, int) (T, error)) (T, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	⟦defer cancel()⟧
+	type res struct {
+		v   T
+		err error
+	}
+	ch := make(chan res, ⟦len(fns)⟧) // ⚠ 缓冲不够 → 失败者泄漏
+	for _, f := range fns {
+		go func() { v, err := f(ctx, id); ch <- res{v, err} }()
+	}
+	var errs []error
+	for range fns {
+		r := <-ch
+		if r.err == nil {
+			return r.v, nil
+		}
+		errs = append(errs, r.err)
+	}
+	var zero T
+	return zero, errors.Join(errs...)
+}
+
+// ---------- L2: Singleflight（来自第 06 章）----------
+func (s *Service) product(ctx context.Context, id int) (*Product, error) {
+	ch := s.sf.DoChan(fmt.Sprintf("product:%d", id), func() (any, error) {
+		c, cancel := context.WithTimeout(⟦context.WithoutCancel(ctx)⟧, 300*time.Millisecond)
+		defer cancel()
+		return s.deps.LoadProduct(c, id)
+	})
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*Product), nil
+	case ⟦<-ctx.Done()⟧:
+		return nil, ctx.Err()
+	}
+}
+
+// ---------- L3: 编排 ----------
+func (s *Service) Get(ctx context.Context, id int) (*Detail, error) {
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+
+	d := &Detail{}
+	g, ctx := ⟦errgroup.WithContext(ctx)⟧
+
+	g.Go(func() error {
+		p, err := s.product(ctx, id)
+		d.Product = p // 💡 不同 goroutine 写不同字段，不构成数据竞争
+		return err
+	})
+	g.Go(func() error {
+		p, err := ⟦first(ctx, id, s.deps.PriceReplicas)⟧
+		d.Price = p
+		return err
+	})
+	g.Go(func() error {
+		n, err := s.deps.Stock(ctx, id)
+		d.Stock = n
+		return err
+	})
+
+	var reviewErr error
+	g.Go(func() error {
+		rctx, rcancel := ⟦context.WithTimeout(ctx, 50*time.Millisecond)⟧ // 💡 可选依赖：更短的独立超时
+		defer rcancel()
+		rv, err := s.deps.Reviews(rctx, id)
+		if err != nil {
+			reviewErr = err
+			return ⟦nil⟧ // ⚠ 可选依赖失败不能返回 err，否则整组会被取消
+		}
+		d.Reviews = rv
+		return nil
+	})
+
+	if err := ⟦g.Wait()⟧; err != nil {
+		return nil, err
+	}
+	if reviewErr != nil {
+		d.Degraded = append(d.Degraded, "reviews")
+	}
+	return d, nil
+}
+
+// ---------- L1: 入口限流 ----------
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.lim.⟦Allow()⟧ {
+		http.Error(w, "busy", ⟦http.StatusTooManyRequests⟧)
+		return
+	}
+	d, err := s.Get(r.Context(), 42)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	fmt.Fprintf(w, "%s price=%d stock=%d degraded=%v", d.Product.Title, d.Price, d.Stock, d.Degraded)
+}
+
+// ---------- 模拟依赖 ----------
+func after[T any](ctx context.Context, d time.Duration, v T, err error) (T, error) {
+	select {
+	case <-time.After(d):
+		return v, err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
+func main() {
+	var dbHits atomic.Int32
+	s := &Service{
+		lim: rate.NewLimiter(100, 30),
+		deps: Deps{
+			LoadProduct: func(ctx context.Context, id int) (*Product, error) {
+				dbHits.Add(1)
+				return after(ctx, 30*time.Millisecond, &Product{ID: id, Title: "iPhone 16"}, nil)
+			},
+			PriceReplicas: []func(context.Context, int) (int64, error){
+				func(ctx context.Context, id int) (int64, error) { return after(ctx, 150*time.Millisecond, int64(599900), nil) }, // 长尾
+				func(ctx context.Context, id int) (int64, error) { return after(ctx, 10*time.Millisecond, int64(599900), nil) },
+			},
+			Stock: func(ctx context.Context, id int) (int, error) { return after(ctx, 20*time.Millisecond, 88, nil) },
+			Reviews: func(ctx context.Context, id int) ([]string, error) {
+				return after(ctx, 500*time.Millisecond, []string{"好"}, nil) // 评论服务很慢
+			},
+		},
+	}
+
+	var wg sync.WaitGroup
+	var ok, limited atomic.Int32
+	var sample atomic.Value
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, httptest.NewRequest("GET", "/item/42", nil))
+			switch rec.Code {
+			case 200:
+				ok.Add(1)
+				sample.Store(rec.Body.String())
+			case 429:
+				limited.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println("200:", ok.Load(), "429:", limited.Load(), "DB 查询次数:", dbHits.Load())
+	fmt.Println(sample.Load())
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>defer cancel()</code> / <code>len(fns)</code>：First 的两个要点（第 04 章）。</li>
+      <li><span class="bn">③</span><code>context.WithoutCancel(ctx)</code>：Singleflight 和 ctx 组合时的关键点（契约 C4 的延伸）。</li>
+      <li><span class="bn">④</span><code>&lt;-ctx.Done()</code>：每个调用方都有自己的超时。</li>
+      <li><span class="bn">⑤</span><code>errgroup.WithContext(ctx)</code>：用同名变量覆盖，后面所有的 <code>ctx</code> 都是派生出来的。</li>
+      <li><span class="bn">⑥</span><code>first(ctx, id, s.deps.PriceReplicas)</code>：价格副本 r0 是长尾（150ms），r1 只需要 10ms，First 让价格在 10ms 左右就返回。</li>
+      <li><span class="bn">⑦</span><code>context.WithTimeout(ctx, 50*time.Millisecond)</code>：评论服务需要 500ms，50ms 后就放弃，页面不会被它拖慢。</li>
+      <li><span class="bn">⑧</span><code>nil</code>：契约 C5——可选依赖的错误不能向上传播。</li>
+      <li><span class="bn">⑨</span><code>g.Wait()</code>。</li>
+      <li><span class="bn">⑩⑪</span><code>Allow()</code> / <code>http.StatusTooManyRequests</code>：50 个并发请求，burst=30，所以大约 30 个返回 200，20 个返回 429。</li>
+    </ol>
+    <p><b>预期输出：</b><code>200: 30 429: 20 DB 查询次数: 1</code>，页面上 <code>degraded=[reviews]</code>，整体耗时约 50ms（由评论的超时决定）。</p>
+    <p><b>追问：</b>如果评论服务很快、但商品 DB 很慢（比如 250ms），会发生什么？—— 整体超时 200ms 先到，<code>s.product</code> 的 select 走 ctx.Done() 分支，返回 DeadlineExceeded → 整组失败 → 返回 502。但 DB 查询仍然会在后台完成（因为 WithoutCancel，最长 300ms）。接上缓存的话，下一个请求就能直接命中。</p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="case2"><span class="sn">8.3</span>案例二：商品批量导入（ETL）</h2>
+<p class="lead">组合：<b>Pipeline + Fan-out/Fan-in + Token Bucket（出口）+ Errgroup 驱动</b></p>
+
+<pre class="diagram">
+  商家上传 CSV（10 万行）
+     │
+  [读取] ──raw──▶ [解析/校验] ──parsed──┬─▶ enrich-1 ─┐
+   1 个              1 个               ├─▶ enrich-2 ─┼──enriched──▶ [攒批写库]
+                                       ├─▶ enrich-3 ─┤                1 个
+                                       └─▶ enrich-4 ─┘
+                                  调用类目服务：lim.Wait(ctx)，≤ 50 QPS
+  所有 stage 都是 g.Go；任何一个返回 err → ctx 取消 → 全部退出 → g.Wait() 返回第一个错误
+  瓶颈是 enrich（调用外部服务），所以只对这一段做 Fan-out
+</pre>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">C2</span><span class="qt">商品批量导入流水线</span><span class="lv">难度 ★★★★★ · 本章最难</span></div>
+  <p class="biz"><b>要求：</b>任意一行数据格式错误，或者类目服务、DB 出错，<b>整个导入任务都要立即停止</b>（导入是事务性的，之后会整体回滚），并且不能泄漏任何 goroutine。enrich 阶段有 4 个 worker，共享一个限流器。写库每 <code>batch</code> 条执行一次。</p>
+  <script type="text/x-go" data-title="p08/c2/main.go" data-file="p08/c2/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
+)
+
+type Row struct {
+	Line  int
+	SKU   string
+	Price int64
+}
+
+type Item struct {
+	Row
+	Category string
+}
+
+type Importer struct {
+	Workers  int
+	Batch    int
+	Lim      *rate.Limiter
+	Category func(ctx context.Context, sku string) (string, error)
+	Save     func(ctx context.Context, items []Item) error
+}
+
+func (im *Importer) Run(ctx context.Context, lines []string) (int64, error) {
+	g, ctx := errgroup.WithContext(ctx)
+	var saved atomic.Int64
+
+	// Stage 1: 读取
+	raw := make(chan string)
+	g.Go(func() error {
+		⟦defer close(raw)⟧
+		for _, l := range lines {
+			select {
+			case raw <- l:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+
+	// Stage 2: 解析 + 校验
+	parsed := make(chan Row)
+	g.Go(func() error {
+		defer close(parsed)
+		n := 0
+		for l := range raw {
+			n++
+			f := strings.Split(l, ",")
+			if len(f) != 2 {
+				return fmt.Errorf("line %d: want 2 fields, got %d", n, len(f))
+			}
+			p, err := strconv.ParseInt(f[1], 10, 64)
+			if err != nil {
+				return ⟦fmt.Errorf("line %d: %w", n, err)⟧
+			}
+			select {
+			case parsed <- Row{Line: n, SKU: f[0], Price: p}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+
+	// Stage 3: Fan-out 富化（瓶颈段）
+	enriched := make(chan Item)
+	var wg ⟦sync.WaitGroup⟧ // 💡 errgroup 等的是"所有 stage"，这里还需要单独等"这一组 worker"
+	for range im.Workers {
+		wg.Add(1)
+		g.Go(func() error {
+			⟦defer wg.Done()⟧
+			for r := range ⟦parsed⟧ { // 💡 竞争消费
+				if err := im.Lim.⟦Wait(ctx)⟧; err != nil { // 出口限流：排队等待令牌
+					return err
+				}
+				cat, err := im.Category(ctx, r.SKU)
+				if err != nil {
+					return fmt.Errorf("line %d category: %w", r.Line, err)
+				}
+				select {
+				case enriched <- Item{Row: r, Category: cat}:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		})
+	}
+	// Fan-in 协调者：所有 enrich worker 结束后关闭 enriched
+	g.Go(func() error {
+		⟦wg.Wait()⟧
+		⟦close(enriched)⟧ // ⚠ 不能由某个 worker 来关闭：其他 worker 可能还在写
+		return nil
+	})
+
+	// Stage 4: 攒批写库（Sink）
+	g.Go(func() error {
+		buf := make([]Item, 0, im.Batch)
+		for it := range enriched {
+			buf = append(buf, it)
+			if len(buf) == im.Batch {
+				if err := im.Save(ctx, buf); err != nil {
+					return err
+				}
+				saved.Add(int64(len(buf)))
+				buf = ⟦make([]Item, 0, im.Batch)⟧
+			}
+		}
+		if ⟦len(buf) > 0⟧ { // 💡 别忘了最后不满一批的数据
+			if err := im.Save(ctx, buf); err != nil {
+				return err
+			}
+			saved.Add(int64(len(buf)))
+		}
+		return nil
+	})
+
+	err := ⟦g.Wait()⟧
+	return saved.Load(), err
+}
+
+func main() {
+	im := &Importer{
+		Workers: 4,
+		Batch:   10,
+		Lim:     rate.NewLimiter(500, 20),
+		Category: func(ctx context.Context, sku string) (string, error) {
+			select {
+			case <-time.After(5 * time.Millisecond):
+				return "手机", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		},
+		Save: func(ctx context.Context, items []Item) error { return nil },
+	}
+
+	good := make([]string, 95)
+	for i := range good {
+		good[i] = fmt.Sprintf("SKU%03d,%d", i, 100+i)
+	}
+	n, err := im.Run(context.Background(), good)
+	fmt.Println("case1 saved:", n, "err:", err)
+
+	bad := append(append([]string{}, good[:50]...), "SKU-X,abc")
+	bad = append(bad, good[50:]...)
+	n, err = im.Run(context.Background(), bad)
+	fmt.Println("case2 saved<95:", n < 95, "err:", err)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>defer close(raw)</code>：Stage 1 拥有 raw。</li>
+      <li><span class="bn">②</span><code>fmt.Errorf("line %d: %w", n, err)</code>：错误信息带上行号，商家才能知道是哪一行出了问题。</li>
+      <li><span class="bn">③④</span><code>sync.WaitGroup</code> / <code>defer wg.Done()</code>：<b>本题最关键的设计</b>。errgroup 的 Wait 要等所有 g.Go 都结束，而 enriched 必须在"这 4 个 worker"结束时就关闭（否则 Sink 永远不会结束，g.Wait 也就永远不会返回 → 死锁）。所以需要一个只管这一组 worker 的子 WaitGroup。</li>
+      <li><span class="bn">⑤</span><code>parsed</code>：4 个 worker 竞争消费。</li>
+      <li><span class="bn">⑥</span><code>Wait(ctx)</code>：出口限流。ctx 取消时 Wait 会立即返回错误。</li>
+      <li><span class="bn">⑦⑧</span><code>wg.Wait()</code> → <code>close(enriched)</code>：Fan-in 协调者。它本身也是一个 g.Go，返回 nil 就行。</li>
+      <li><span class="bn">⑨</span><code>make([]Item, 0, im.Batch)</code>：这里 Save 是同步调用，复用 buf 看起来也可以；但如果 Save 内部异步持有了切片（比如交给另一个 goroutine 去写），复用就会出错。养成"交出去就换新的"的习惯。</li>
+      <li><span class="bn">⑩</span><code>len(buf) &gt; 0</code>：95 条数据，每批 10 条，最后 5 条就靠它写入。</li>
+      <li><span class="bn">⑪</span><code>g.Wait()</code>。</li>
+    </ol>
+    <p><b>出错时的退出链路（这一段一定要能讲清楚）：</b>解析遇到 "abc" → Stage 2 返回 err → errgroup 取消 ctx，<b>同时</b> Stage 2 的 defer 关闭 parsed → Stage 1 的 select 走 ctx.Done → enrich worker 的 range parsed 结束（或者 Wait/select 因为 ctx 取消而返回）→ wg 归零 → 协调者关闭 enriched → Sink 的 range 结束 → g.Wait 返回"line 51: ..."。<b>每一个 goroutine 都有退出路径。</b></p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="case3"><span class="sn">8.4</span>案例三：竞品价格监控爬虫</h2>
+<p class="lead">组合：<b>Worker Pool + 按域名的 Token Bucket + Fan-in 汇总</b></p>
+
+<pre class="diagram">
+  URL 列表（多个域名混在一起）
+     │
+     ▼
+  [ urls chan ] ──▶ worker × N ──┬─ 取出 URL → 找到它所在域名的 limiter → Wait(ctx)（礼貌爬取：每个域名 ≤ R QPS）
+                                 └─ 抓取 → results chan
+                                                 │
+                                                 ▼ 单个汇总 goroutine：按域名统计（map 只被它一个 goroutine 访问）
+  到达总时限 → ctx 取消 → 所有 worker 退出 → close(results) → 汇总结束
+</pre>
+<div class="note note--arch"><div class="h">为什么按域名限流，而不是用一个全局限流器？</div>
+<p>全局 10 QPS 时，如果 URL 列表里 90% 都是 a.com，那么 a.com 会承受接近 10 QPS 的压力，很可能被封 IP；同时 b.com 的 URL 也会被 a.com 的请求拖慢。<b>按域名设置限流器 = 每个"下游"都单独受到保护</b>，这和第 07 章 Q2 中按 API Key 限流是同样的结构。</p>
+</div>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">C3</span><span class="qt">价格监控爬虫</span><span class="lv">难度 ★★★★</span></div>
+  <p class="biz"><b>要求：</b>N 个 worker；每个域名一个限流器（懒创建，并发安全）；结果由<b>唯一</b>的汇总 goroutine 统计（不加锁）；整个任务有总时限，到时间就停止，并返回已经完成的统计结果。</p>
+  <script type="text/x-go" data-title="p08/c3/main.go" data-file="p08/c3/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+type Page struct {
+	Host  string
+	Price int
+	Err   error
+}
+
+type HostLimiters struct {
+	mu sync.Mutex
+	m  map[string]*rate.Limiter
+	r  rate.Limit
+	b  int
+}
+
+func (h *HostLimiters) Get(host string) *rate.Limiter {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	l, ok := h.m[host]
+	if !ok {
+		l = rate.NewLimiter(h.r, h.b)
+		h.m[host] = l
+	}
+	return l
+}
+
+func fetch(ctx context.Context, u string) (int, error) {
+	select {
+	case <-time.After(5 * time.Millisecond):
+		return 100, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func Crawl(ctx context.Context, urls []string, workers int, perHost rate.Limit) map[string]int {
+	jobs := make(chan string)
+	results := make(chan Page, workers)
+	lims := &HostLimiters{m: map[string]*rate.Limiter{}, r: perHost, b: 1}
+
+	// 生产者
+	go func() {
+		⟦defer close(jobs)⟧
+		for _, u := range urls {
+			select {
+			case jobs <- u:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// Worker Pool
+	var wg sync.WaitGroup
+	for range workers {
+		⟦wg.Add(1)⟧
+		go func() {
+			defer wg.Done()
+			for u := range jobs {
+				pu, err := url.Parse(u)
+				if err != nil {
+					continue
+				}
+				host := pu.Host
+				if err := ⟦lims.Get(host).Wait(ctx)⟧; err != nil {
+					return // 💡 ctx 取消了（或者等待时间超过了 deadline）：worker 退出
+				}
+				price, err := fetch(ctx, u)
+				select {
+				case results <- Page{Host: host, Price: price, Err: err}:
+				case ⟦<-ctx.Done()⟧:
+					return
+				}
+			}
+		}()
+	}
+
+	// 协调者
+	go func() {
+		⟦wg.Wait()⟧
+		⟦close(results)⟧
+	}()
+
+	// Fan-in 汇总：唯一一个访问 stat 的 goroutine
+	stat := map[string]int{}
+	for p := ⟦range results⟧ {
+		if p.Err == nil {
+			⟦stat[p.Host]++⟧ // 💡 只有这一个 goroutine 写 map，不需要加锁
+		}
+	}
+	return stat
+}
+
+func main() {
+	var urls []string
+	for i := range 40 {
+		urls = append(urls, fmt.Sprintf("https://a.com/item/%d", i))
+		if i < 10 {
+			urls = append(urls, fmt.Sprintf("https://b.com/item/%d", i))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	stat := Crawl(ctx, urls, 8, 40) // 每个域名 40 QPS
+	// a.com 有 40 个 URL，但 500ms × 40 QPS ≈ 20 个；b.com 只有 10 个，可以全部抓完
+	fmt.Println("b.com:", stat["b.com"], "| a.com 被限速(<40):", stat["a.com"] < 40, "| 按时结束:", time.Since(start) < 700*time.Millisecond)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>defer close(jobs)</code>：生产者关闭 jobs。</li>
+      <li><span class="bn">②</span><code>wg.Add(1)</code>：在 go 之前调用。</li>
+      <li><span class="bn">③</span><code>lims.Get(host).Wait(ctx)</code>：按域名获取限流器并等待令牌。<b>rate.Limiter.Wait 的一个特性：</b>如果 ctx 的 deadline 早于预计拿到令牌的时间，它会<b>立刻</b>返回错误，所以 a.com 的 worker 不会白白等到超时。</li>
+      <li><span class="bn">④</span><code>&lt;-ctx.Done()</code>：发送结果也要可以取消。这里 results 有缓冲，但汇总端可能比较慢，所以仍然要加上。</li>
+      <li><span class="bn">⑤⑥</span><code>wg.Wait()</code> → <code>close(results)</code>：Worker Pool 的核心不变式。</li>
+      <li><span class="bn">⑦⑧</span><code>range results</code> / <code>stat[p.Host]++</code>：用"状态只属于一个 goroutine"来代替加锁。</li>
+    </ol>
+    <p><b>一个值得思考的问题：</b>8 个 worker 中，如果有 7 个都在等 a.com 的令牌，b.com 的 URL 就只剩 1 个 worker 来处理（队头阻塞）。改进方法：<b>按域名分区</b>（第 03 章 Q3）——每个域名一个队列，a.com 再慢也不会影响 b.com。这就是生产级爬虫框架都会"按 host 分队列"的原因。</p>
+  </div></details>
+</div>
+
+<!-- ================================================================== -->
+<h2 id="case4"><span class="sn">8.5</span>案例四：通知中心（短信多供应商）</h2>
+<p class="lead">组合：<b>Worker Pool（常驻）+ Singleflight（模板加载）+ Token Bucket（供应商 QPS）+ 顺序故障转移</b>，并考查一个架构判断：<em>这里为什么不能用 First？</em></p>
+
+<pre class="diagram">
+  业务方 ── Submit(msg) ──▶ [ jobs ] ──▶ worker × N
+                                          │ ① 加载模板：singleflight("tpl:"+id)（同一时刻相同模板的加载只执行一次）
+                                          │ ② lim.Wait(ctx)：全局短信 QPS 配额
+                                          │ ③ 发送：先用 vendor[0]，失败再用 vendor[1]……（顺序故障转移，带幂等键 msg.ID）
+                                          │ ④ 每个任务一层 recover
+  Shutdown：close(jobs) → wg.Wait()（处理完剩余任务）
+</pre>
+
+<div class="note note--pit"><div class="h">为什么这里不能用 First（同时向多个供应商发送）？</div>
+<p>发短信<b>不是幂等操作</b>。同时向两个供应商发送，用户就会收到两条验证码，而且要付两份钱。写操作只能用<b>顺序故障转移</b>：明确失败了，才换下一个供应商。即使是顺序转移，也存在"第一家其实已经发出去了，只是响应超时"的情况，所以还要带上<b>幂等键</b>（msg.ID），让供应商去重。</p>
+</div>
+
+<div class="quiz">
+  <div class="qh"><span class="qn">C4</span><span class="qt">通知中心</span><span class="lv">难度 ★★★★</span></div>
+  <p class="biz"><b>要求：</b>按照上面的架构图补全代码。假设 Submit 只被一个生产者 goroutine 调用（简化：不需要第 01 章的读写锁）；模板加载要合并；发送要限速；供应商按顺序故障转移；某条消息 panic 不能影响 worker。</p>
+  <script type="text/x-go" data-title="p08/c4/main.go" data-file="p08/c4/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
+)
+
+type Msg struct {
+	ID    string // 幂等键
+	Phone string
+	Tpl   string
+	Code  string
+}
+
+type Vendor func(ctx context.Context, idemKey, phone, text string) error
+
+type Notifier struct {
+	jobs    chan Msg
+	wg      sync.WaitGroup
+	lim     *rate.Limiter
+	sf      singleflight.Group
+	vendors []Vendor
+	loadTpl func(ctx context.Context, id string) (string, error)
+
+	Sent, Failed, Panicked, TplLoads atomic.Int32
+}
+
+func NewNotifier(ctx context.Context, workers int, qps rate.Limit, vendors []Vendor,
+	loadTpl func(context.Context, string) (string, error)) *Notifier {
+	n := &Notifier{
+		jobs:    make(chan Msg, workers*2),
+		lim:     rate.NewLimiter(qps, 1),
+		vendors: vendors,
+		loadTpl: loadTpl,
+	}
+	for range workers {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			for m := range n.jobs {
+				n.handle(ctx, m)
+			}
+		}()
+	}
+	return n
+}
+
+func (n *Notifier) handle(ctx context.Context, m Msg) {
+	⟦defer⟧ func() {
+		if r := ⟦recover()⟧; r != nil {
+			n.Panicked.Add(1)
+		}
+	}() // 💡 每个任务一层 recover，worker 不会因为 panic 而退出
+
+	// ① 模板加载：并发的相同模板只加载一次
+	v, err, _ := n.sf.⟦Do⟧("tpl:"+m.Tpl, func() (any, error) {
+		n.TplLoads.Add(1)
+		return n.loadTpl(ctx, m.Tpl)
+	})
+	if err != nil {
+		n.Failed.Add(1)
+		return
+	}
+	text := fmt.Sprintf(v.(⟦string⟧), m.Code)
+
+	// ② 全局限速
+	if err := ⟦n.lim.Wait(ctx)⟧; err != nil {
+		n.Failed.Add(1)
+		return
+	}
+
+	// ③ 顺序故障转移（⚠ 不能用 First 并发发送：短信不是幂等的）
+	for _, send := range n.vendors {
+		vctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		err = send(vctx, ⟦m.ID⟧, m.Phone, text) // 💡 带上幂等键，供应商可以去重
+		⟦cancel()⟧
+		if err == nil {
+			n.Sent.Add(1)
+			⟦return⟧ // 💡 成功了就不要再发给下一个供应商
+		}
+	}
+	n.Failed.Add(1)
+}
+
+func (n *Notifier) Submit(ctx context.Context, m Msg) error {
+	select {
+	case n.jobs <- m:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (n *Notifier) Shutdown() {
+	⟦close(n.jobs)⟧
+	⟦n.wg.Wait()⟧ // 💡 等所有 worker 处理完队列里剩余的消息
+}
+
+func main() {
+	var aliCalls atomic.Int32
+	ali := func(ctx context.Context, key, phone, text string) error {
+		if aliCalls.Add(1)%3 == 0 {
+			return errors.New("ali: 503") // 每 3 次失败一次
+		}
+		return nil
+	}
+	tencent := func(ctx context.Context, key, phone, text string) error { return nil }
+	loadTpl := func(ctx context.Context, id string) (string, error) {
+		time.Sleep(20 * time.Millisecond)
+		return "【商城】验证码 %s，5 分钟内有效", nil
+	}
+
+	n := NewNotifier(context.Background(), 4, 200, []Vendor{ali, tencent}, loadTpl)
+	for i := range 30 {
+		_ = n.Submit(context.Background(), Msg{ID: fmt.Sprint("m", i), Phone: "138...", Tpl: "login", Code: fmt.Sprint(1000 + i)})
+	}
+	n.Shutdown()
+	fmt.Println("sent:", n.Sent.Load(), "failed:", n.Failed.Load(), "| 模板加载次数远小于 30:", n.TplLoads.Load() < 15)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>defer</code> + <code>recover()</code>：每个任务一层（第 01 章）。</li>
+      <li><span class="bn">③④</span><code>Do</code> / <code>string</code>：模板会被所有 worker 同时需要，用 singleflight 合并并发加载（但它不是缓存，见下方说明）。</li>
+      <li><span class="bn">⑤</span><code>n.lim.Wait(ctx)</code>：出口限速，排队等待而不是丢弃。</li>
+      <li><span class="bn">⑥</span><code>m.ID</code>：幂等键。</li>
+      <li><span class="bn">⑦</span><code>cancel()</code>：在循环里要立刻调用，不能用 defer（第 01 章 Q3）。</li>
+      <li><span class="bn">⑧</span><code>return</code>：漏掉这一行，每条短信都会被所有供应商各发一次。</li>
+      <li><span class="bn">⑨⑩</span><code>close(n.jobs)</code> → <code>n.wg.Wait()</code>：优雅停机。</li>
+    </ol>
+    <p>预期：<code>sent: 30 failed: 0</code>——阿里云失败的那些消息被腾讯云接住了。</p>
+    <p><b>模板加载次数为什么不是 1？</b>运行一下就会发现大约是 30 / 4 ≈ 7～8 次。因为 singleflight <b>只合并同一时刻正在进行的调用</b>：一轮 4 个 worker 同时加载，被合并成 1 次；加载完成后 key 被删除，下一轮再来就会重新加载。这再次说明 <b>singleflight 不是缓存</b>（第 06 章）。生产中的正确做法是"本地缓存（带 TTL）+ 缓存未命中时走 singleflight"，这样加载次数才会降到 1。</p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">8.6</span>架构师自检清单（拿去做 Code Review）</h2>
+<table class="tbl">
+  <tr><th>检查项</th><th>问自己</th></tr>
+  <tr><td>泄漏</td><td>每个 <code>go</code> 语句，都能说出它<b>在什么条件下退出</b>吗？每个发送都在带 ctx 的 select 里吗？</td></tr>
+  <tr><td>关闭</td><td>每个 channel 的拥有者是谁？多个写方的 channel，是由协调者在 wg.Wait 之后关闭的吗？</td></tr>
+  <tr><td>取消</td><td>子任务用的是派生的 ctx 吗？超时是从外向内越来越短吗？</td></tr>
+  <tr><td>错误</td><td>每个依赖是必需的还是可选的？可选依赖的错误被拦住了吗？</td></tr>
+  <tr><td>容量</td><td>并发上限是多少、依据是什么？队列是有界的吗？满了以后是阻塞、拒绝还是丢弃？</td></tr>
+  <tr><td>速率</td><td>调用下游时同时限制了速率（令牌桶）和并发数（信号量）吗？</td></tr>
+  <tr><td>panic</td><td>每个 goroutine 的入口都有 recover 吗（尤其是执行业务回调的地方）？</td></tr>
+  <tr><td>幂等</td><td>有没有对写操作做竞速或重试？有幂等键吗？</td></tr>
+  <tr><td>共享</td><td>singleflight 或缓存返回的对象，有人在修改吗？</td></tr>
+  <tr><td>验证</td><td>跑过 <code>go test -race</code> 吗？有覆盖"取消 / 超时 / 出错"路径的测试吗？（下一章）</td></tr>
+</table>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

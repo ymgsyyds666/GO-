@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>05 Errgroup 错误组 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">PATTERN 05 · ERRGROUP</div>
+  <h1>Errgroup：带错误语义和取消能力的 WaitGroup</h1>
+  <p>并发执行一组任务，<b>任意一个失败就取消整组</b>，<code>Wait()</code> 返回第一个错误。它把你在前几章手写的"WaitGroup + 错误收集 + cancel + 信号量"四件事封装成了一个对象。在一次性的批量并发场景里，它是<b>生产中使用最多</b>的并发工具。</p>
+  <div class="meta"><span class="chip c">errgroup.WithContext</span><span class="chip c">SetLimit</span><span class="chip c">ctx</span><span class="chip">批量 RPC · 并行查询 · 需要错误传播的任务</span></div>
+</header>
+
+<h2 id="model"><span class="sn">5.1</span>对象建模：读懂 errgroup.Group 的源码</h2>
+<p class="lead">errgroup 的源码只有一百多行，非常适合作为"把并发模式封装成对象"的范例。下面是 v0.16 的核心结构：</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">errgroup.Group<small>golang.org/x/sync/errgroup</small></div>
+  <div><span class="lb">STATE</span><br>- wg&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;sync.WaitGroup&nbsp;&nbsp;<i>// 等待</i><br>- errOnce sync.Once&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// 只记录第一个错误</i><br>- err&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;error<br>- cancel&nbsp;&nbsp;func(error)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// WithContext 时才有</i><br>- sem&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;chan token&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// SetLimit 时才有（信号量）</i></div>
+  <div><span class="lb">BEHAVIOR</span><br>+ WithContext(ctx) (*Group, ctx)<br>+ Go(f func() error)&nbsp;&nbsp;&nbsp;&nbsp;<i>// 达到上限时阻塞</i><br>+ TryGo(f) bool&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// 达到上限时返回 false</i><br>+ SetLimit(n)<br>+ Wait() error</div>
+  <div class="inv">不变式：① 第一个非 nil 错误会触发 cancel ② Wait 返回后 ctx 一定已经被取消 ③ 不能复用（一个 Group 对应一批任务）</div>
+</div>
+<div>
+<script type="text/x-go" data-title="errgroup.Go 核心逻辑（v0.16 源码摘录）">
+func (g *Group) Go(f func() error) {
+	if g.sem != nil {
+		g.sem <- token{} // 信号量：满了就阻塞
+	}
+	g.wg.Add(1)
+	go func() {
+		defer g.done() // 释放信号量 + wg.Done()
+		if err := f(); err != nil {
+			g.errOnce.Do(func() { // 只有第一个错误会被记录
+				g.err = err
+				if g.cancel != nil {
+					g.cancel(g.err) // 通知其他任务：别干了
+				}
+			})
+		}
+	}()
+}
+
+func (g *Group) Wait() error {
+	g.wg.Wait()
+	if g.cancel != nil {
+		g.cancel(g.err) // 无论成功失败，都释放 ctx
+	}
+	return g.err
+}
+</script>
+</div>
+</div>
+
+<div class="note note--oop"><div class="h">面向对象视角：这是一个"组合"出来的对象</div>
+<p>Group = <code>WaitGroup</code>（等待）+ <code>Once</code>（第一个错误）+ <code>cancel</code>（传播）+ <code>chan</code> 信号量（限流）。它没有发明任何新的原语，只是把它们<b>组合</b>起来，并且对外隐藏了细节——调用方只需要会 <code>Go</code> 和 <code>Wait</code>。</p>
+<p>零值可用：<code>var g errgroup.Group</code> 就能直接用（没有 cancel、没有上限）。这是 Go 推荐的对象设计方式（<code>sync.Mutex</code>、<code>bytes.Buffer</code> 都是零值可用的）。</p>
+</div>
+
+<h3>行为时序</h3>
+<pre class="diagram">
+  g, ctx := errgroup.WithContext(parent)
+  g.Go(A) ──────────────────────✔ nil
+  g.Go(B) ──────✘ err1 ─▶ errOnce: g.err = err1, cancel(ctx)
+  g.Go(C) ─────────────▶ 看到 ctx.Done() → return ctx.Err()   ← 被忽略（不是第一个错误）
+  g.Go(D) ───────────────────────────────────────────────── 不检查 ctx，傻跑到底 ⚠
+  g.Wait() ═══════════════════════════════════════════════▶ 等 A B C D 全部返回 → 返回 err1
+
+  ⚠ 关键认知：errgroup 只是"发信号"，它<b>不能强行终止</b> goroutine。D 不检查 ctx，Wait 就要一直等 D 跑完。
+</pre>
+
+<h2 id="design"><span class="sn">5.2</span>架构设计：什么时候用、怎么用对</h2>
+<table class="tbl">
+  <tr><th>问题</th><th>决策</th></tr>
+  <tr><td>和 Worker Pool 怎么选</td><td><b>一次性批量 + 需要错误传播</b> → errgroup（代码短一半）。<b>常驻服务 + 持续接任务</b> → Worker Pool。</td></tr>
+  <tr><td>Q1 并发上限</td><td><code>g.SetLimit(n)</code>：<b>必须在第一次 Go 之前调用</b>。Go 在达到上限时会阻塞调用方，相当于自带背压。不设上限时，1 万个任务就是 1 万个 goroutine 同时打到下游。</td></tr>
+  <tr><td>Q4 取消</td><td>子任务必须用 <b>WithContext 返回的 ctx</b>，并把它传到所有 IO 调用里。</td></tr>
+  <tr><td>Q5 错误语义</td><td>默认是 fail-fast。需要"全部跑完再汇总"时，<b>子任务返回 nil</b>，把错误写进 <code>errs[i]</code>，最后 <code>errors.Join</code>（见 Q3）。</td></tr>
+  <tr><td>Q6 panic</td><td><b>errgroup 不会帮你 recover。</b>子任务 panic 会直接让进程崩溃。生产中要包一层 <code>safeGo</code>，把 panic 转成 error（见 Q2）。</td></tr>
+  <tr><td>Q7 结果收集</td><td>预分配 <code>results := make([]T, len(items))</code>，每个任务写 <code>results[i]</code>，Wait 之后再读。<b>不要用共享 slice 的 append</b>。</td></tr>
+  <tr><td>ctx 的作用域</td><td>派生的 ctx 在 <b>Wait 返回后就被取消了</b>。不要把它保存下来，在 Wait 之后继续用（常见 bug：用它去做后续的 DB 查询，结果全是 context canceled）。</td></tr>
+</table>
+
+<h2 id="code"><span class="sn">5.3</span>代码实现</h2>
+
+<h3>① 手写 mini errgroup（理解原理的最好方式）</h3>
+<script type="text/x-go" data-title="p05/mini/main.go —— 50 行实现一个带上限的 errgroup" data-file="p05/mini/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Group struct {
+	wg      sync.WaitGroup
+	errOnce sync.Once
+	err     error
+	cancel  context.CancelFunc
+	sem     chan struct{}
+}
+
+func WithContext(ctx context.Context) (*Group, context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	return &Group{cancel: cancel}, ctx
+}
+
+func (g *Group) SetLimit(n int) { g.sem = make(chan struct{}, n) }
+
+func (g *Group) Go(f func() error) {
+	if g.sem != nil {
+		g.sem <- struct{}{} // 获取许可
+	}
+	g.wg.Add(1)
+	go func() {
+		defer func() {
+			if g.sem != nil {
+				<-g.sem // 释放许可
+			}
+			g.wg.Done()
+		}()
+		if err := f(); err != nil {
+			g.errOnce.Do(func() {
+				g.err = err
+				if g.cancel != nil {
+					g.cancel()
+				}
+			})
+		}
+	}()
+}
+
+func (g *Group) Wait() error {
+	g.wg.Wait()
+	if g.cancel != nil {
+		g.cancel()
+	}
+	return g.err
+}
+
+func main() {
+	g, ctx := WithContext(context.Background())
+	g.SetLimit(2)
+	for i := range 6 {
+		g.Go(func() error {
+			select {
+			case <-time.After(time.Duration(10*(i+1)) * time.Millisecond):
+				if i == 2 {
+					return errors.New("task 2 failed")
+				}
+				fmt.Println("task", i, "done")
+				return nil
+			case <-ctx.Done():
+				fmt.Println("task", i, "canceled")
+				return ctx.Err()
+			}
+		})
+	}
+	fmt.Println("Wait:", g.Wait())
+}
+</script>
+
+<h3>② 生产常用写法：并行查询 + 结果写入预分配切片</h3>
+<script type="text/x-go" data-title="p05/basic/main.go" data-file="p05/basic/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type User struct {
+	ID   int
+	Name string
+}
+
+func getUser(ctx context.Context, id int) (User, error) {
+	select {
+	case <-time.After(10 * time.Millisecond):
+		return User{ID: id, Name: fmt.Sprintf("user-%d", id)}, nil
+	case <-ctx.Done():
+		return User{}, ctx.Err()
+	}
+}
+
+func GetUsers(ctx context.Context, ids []int) ([]User, error) {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(8) // 💡 在第一次 Go 之前调用
+	users := make([]User, len(ids))
+	for i, id := range ids {
+		g.Go(func() error {
+			u, err := getUser(ctx, id)
+			if err != nil {
+				return fmt.Errorf("get user %d: %w", id, err)
+			}
+			users[i] = u // 每个任务写自己的下标，不需要加锁
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
+func main() {
+	ids := make([]int, 40)
+	for i := range ids {
+		ids[i] = i + 1
+	}
+	start := time.Now()
+	us, err := GetUsers(context.Background(), ids)
+	// 40 个 / 8 并发 × 10ms ≈ 50ms
+	fmt.Println(len(us), us[39].Name, err, time.Since(start) < 150*time.Millisecond)
+}
+</script>
+
+<div class="note note--pit"><div class="h">易错点</div>
+<ol>
+  <li><b>用错 ctx</b>：<code>g, gctx := errgroup.WithContext(ctx)</code>，子任务却在用 <code>ctx</code>。用同名变量覆盖（<code>g, ctx := ...</code>）可以从根本上避免这个问题。</li>
+  <li><b>SetLimit 放在 Go 之后</b>：有任务在运行时调用 SetLimit 会 panic。</li>
+  <li><b>子任务 panic</b>：errgroup 不会 recover，整个进程直接崩溃。</li>
+  <li><b>Wait 之后继续用派生的 ctx</b>：此时它已经被取消了。</li>
+  <li><b>以为 errgroup 会"杀掉"其他任务</b>：它只是 cancel ctx，任务自己不检查 ctx 就会一直跑。</li>
+  <li><b>Group 复用</b>：Wait 之后再 Go，第一批的错误状态还保留着，结果不可预测。一批任务用一个新的 Group。</li>
+</ol>
+</div>
+
+<h2 id="quiz"><span class="sn">5.4</span>业务填空题</h2>
+
+<!-- ======================= Q1 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q1</span><span class="qt">下单前校验：并行检查库存、风控、优惠券，任一失败立即拒绝</span><span class="lv">难度 ★★☆</span></div>
+  <p class="biz"><b>业务背景：</b>用户点击"提交订单"时，要调用 3 个服务做校验，<b>任何一个不通过就立即拒绝下单</b>，而且不用再等其他服务返回（节省时间，也减轻下游压力）。三个都通过后，返回可用的优惠金额。</p>
+  <script type="text/x-go" data-title="p05/q1/main.go" data-file="p05/q1/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+var ErrOutOfStock = errors.New("库存不足")
+
+func checkStock(ctx context.Context, sku string) error {
+	return sleepOr(ctx, 30*time.Millisecond, ErrOutOfStock)
+}
+func checkRisk(ctx context.Context, uid int) error {
+	return sleepOr(ctx, 100*time.Millisecond, nil)
+}
+func couponDiscount(ctx context.Context, uid int) (int, error) {
+	return 500, sleepOr(ctx, 60*time.Millisecond, nil)
+}
+
+func PreCheck(ctx context.Context, uid int, sku string) (int, error) {
+	g, ctx := ⟦errgroup.WithContext(ctx)⟧ // ⚠ 新 ctx 覆盖旧 ctx，避免子任务误用外层 ctx
+
+	var discount int // 💡 只被一个子任务写入，Wait 之后读取，不需要加锁
+	g.⟦Go⟧(func() error {
+		return checkStock(⟦ctx⟧, sku)
+	})
+	g.Go(func() error {
+		return checkRisk(ctx, uid)
+	})
+	g.Go(func() error {
+		d, err := couponDiscount(ctx, uid)
+		if err != nil {
+			return ⟦err⟧
+		}
+		⟦discount = d⟧
+		return nil
+	})
+
+	if err := ⟦g.Wait()⟧; err != nil {
+		return 0, ⟦fmt.Errorf("precheck: %w", err)⟧ // 💡 用 %w 包装，调用方才能 errors.Is(err, ErrOutOfStock)
+	}
+	return discount, nil
+}
+
+func sleepOr(ctx context.Context, d time.Duration, err error) error {
+	select {
+	case <-time.After(d):
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func main() {
+	start := time.Now()
+	d, err := PreCheck(context.Background(), 1, "SKU-1")
+	fmt.Println(d, err)
+	fmt.Println("是库存问题:", errors.Is(err, ErrOutOfStock))
+	fmt.Println("30ms 左右就返回了(没有等风控的 100ms):", time.Since(start) < 70*time.Millisecond)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>errgroup.WithContext(ctx)</code>。</li>
+      <li><span class="bn">②</span><code>Go</code>：启动子任务。</li>
+      <li><span class="bn">③</span><code>ctx</code>：派生的 ctx，库存失败后风控和优惠券的 select 会走到 <code>ctx.Done()</code> 分支。</li>
+      <li><span class="bn">④⑤</span><code>err</code> / <code>discount = d</code>：结果通过闭包写入外部变量。Wait 内部的 <code>wg.Wait()</code> 保证了 happens-before，所以 Wait 之后读取是安全的。</li>
+      <li><span class="bn">⑥</span><code>g.Wait()</code>：返回第一个错误，也就是 ErrOutOfStock（风控和优惠券返回的 context.Canceled 被丢弃了）。</li>
+      <li><span class="bn">⑦</span><code>fmt.Errorf("precheck: %w", err)</code>：包装错误，同时保留错误链。</li>
+    </ol>
+    <p><b>耗时：</b>库存 30ms 返回错误 → cancel → 其他两个任务立即返回 → Wait 在约 30ms 后返回。如果用普通 WaitGroup，要等到 100ms。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q2 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q2</span><span class="qt">运营：批量给 1 万个商家推送账单（限制并发 + panic 防护）</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>业务背景：</b>每月 1 号给所有商家推送账单。推送接口限制<b>最多 limit 个并发</b>。某些商家的数据有问题，会让推送 SDK 发生 panic，这<b>绝对不能让整个批处理任务崩掉</b>，而是要把 panic 当成一个普通错误处理。任何一个商家推送失败，整批都要停止（运营核对后再重跑）。</p>
+  <script type="text/x-go" data-title="p05/q2/main.go" data-file="p05/q2/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+// safe 把 panic 转换成 error。⚠ errgroup 本身不会 recover
+func safe(f func() error) func() error {
+	return func() (err error) { // 💡 命名返回值：defer 里才能修改返回的 err
+		defer func() {
+			if r := ⟦recover()⟧; r != nil {
+				⟦err⟧ = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+			}
+		}()
+		return ⟦f()⟧
+	}
+}
+
+var running, peak atomic.Int32
+
+func push(ctx context.Context, merchantID int) error {
+	n := running.Add(1)
+	defer running.Add(-1)
+	for { // 记录并发峰值（用 CAS 更新最大值）
+		p := peak.Load()
+		if n <= p || peak.⟦CompareAndSwap(p, n)⟧ {
+			break
+		}
+	}
+	if merchantID == 37 {
+		var m map[string]int
+		m["x"] = 1 // 模拟 SDK 中的 bug：向 nil map 赋值导致 panic
+	}
+	select {
+	case <-time.After(5 * time.Millisecond):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func PushBills(ctx context.Context, ids []int, limit int) error {
+	g, ctx := errgroup.WithContext(ctx)
+	⟦g.SetLimit(limit)⟧ // ⚠ 必须在第一次 g.Go 之前调用
+	for _, id := range ids {
+		if ⟦ctx.Err() != nil⟧ { // 💡 已经有任务失败：不再启动新任务，直接停止派发
+			break
+		}
+		g.Go(⟦safe⟧(func() error {
+			return push(ctx, id)
+		}))
+	}
+	return g.Wait()
+}
+
+func main() {
+	ids := make([]int, 200)
+	for i := range ids {
+		ids[i] = i
+	}
+	err := PushBills(context.Background(), ids, 10)
+	fmt.Println("出错了:", err != nil, "| 并发峰值 ≤ 10:", peak.Load() <= 10)
+	if err != nil {
+		fmt.Println(strings.SplitN(err.Error(), "\n", 2)[0]) // 只打印第一行，堆栈太长
+	}
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>recover()</code> / <code>err</code>：在 defer 里修改<b>命名返回值</b>，这是把 panic 转成 error 的标准写法。如果没有命名返回值，defer 里就改不了返回结果。</li>
+      <li><span class="bn">③</span><code>f()</code>：执行原函数。</li>
+      <li><span class="bn">④</span><code>CompareAndSwap(p, n)</code>：用 CAS 循环来"更新最大值"，是 atomic 的经典用法（第 09 章会讲）。</li>
+      <li><span class="bn">⑤</span><code>g.SetLimit(limit)</code>：达到上限后，<code>g.Go</code> 会<b>阻塞 for 循环</b>，所以任何时刻最多只有 limit 个 goroutine，不会一下子创建 1 万个。</li>
+      <li><span class="bn">⑥</span><code>ctx.Err() != nil</code>：fail-fast 的优化——出错之后不要再启动剩下的几千个任务（这些任务虽然会马上因为 ctx 取消而返回，但仍然要创建 goroutine）。</li>
+      <li><span class="bn">⑦</span><code>safe</code>：每个子任务都包一层。</li>
+    </ol>
+    <p><b>注意：</b>恢复 panic 后，要把堆栈（<code>debug.Stack()</code>）记录到日志里，否则线上排查时根本不知道 panic 发生在哪里。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q3 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q3</span><span class="qt">数据报表：查询多个分库，失败的分库不影响其他分库（全部跑完再汇总错误）</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>业务背景：</b>运营报表要从 8 个分库里统计订单数。和 Q1 不同，这里<b>不要 fail-fast</b>：某个分库挂了，其他分库的数据照样要统计，只是在报表上标记"数据不完整"。需要返回成功分库的总数和所有失败的原因。（提示：errgroup 也能用来做这件事——让子任务<b>返回 nil</b>，把错误单独存下来。）</p>
+  <script type="text/x-go" data-title="p05/q3/main.go" data-file="p05/q3/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"golang.org/x/sync/errgroup"
+)
+
+func countShard(ctx context.Context, shard int) (int, error) {
+	if shard == 3 || shard == 6 {
+		return 0, fmt.Errorf("shard-%d: i/o timeout", shard)
+	}
+	return 100 * (shard + 1), nil
+}
+
+type Report struct {
+	Total   int
+	Partial bool  // 是否有分库失败
+	Err     error // 所有失败原因
+}
+
+func Build(ctx context.Context, shards int) Report {
+	⟦var g errgroup.Group⟧ // 💡 不需要 fail-fast，所以不用 WithContext，零值 Group 就能用
+	g.SetLimit(4)
+
+	counts := make([]int, shards)
+	errs := ⟦make([]error, shards)⟧ // 💡 每个分库一个位置，并发写入不同下标，不需要加锁
+	for i := range shards {
+		g.Go(func() error {
+			n, err := countShard(ctx, i)
+			counts[i], errs[i] = n, err
+			return ⟦nil⟧ // ⚠ 返回 nil：不触发"第一个错误"的逻辑，其他分库照常执行
+		})
+	}
+	_ = g.Wait()
+
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	joined := ⟦errors.Join(errs...)⟧ // 💡 nil 会被自动忽略；全部是 nil 时返回 nil
+	return Report{Total: total, Partial: ⟦joined != nil⟧, Err: joined}
+}
+
+func main() {
+	r := Build(context.Background(), 8)
+	fmt.Println("total:", r.Total, "partial:", r.Partial)
+	fmt.Println(r.Err)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>var g errgroup.Group</code>：零值 Group 没有 cancel，即使有错误也不会取消其他任务。这里只用它的"WaitGroup + SetLimit"能力，比自己写信号量更简洁。</li>
+      <li><span class="bn">②</span><code>make([]error, shards)</code>：错误也按下标保存。</li>
+      <li><span class="bn">③</span><code>nil</code>：这是"收集所有错误"和"fail-fast"之间唯一的区别。</li>
+      <li><span class="bn">④</span><code>errors.Join(errs...)</code>：会跳过 nil；如果全部是 nil 就返回 nil。</li>
+      <li><span class="bn">⑤</span><code>joined != nil</code>。</li>
+    </ol>
+    <p>total = 100×(1+2+3+5+6+8) = 2500；Err 里包含 shard-3 和 shard-6 两个错误。<b>架构选择：</b>"fail-fast 还是 best-effort"是一个业务决策，不是技术决策。下单校验必须 fail-fast；报表、搜索聚合、首页推荐通常是 best-effort。</p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">5.5</span>本章要点</h2>
+<ul>
+  <li><b>本质：</b>WaitGroup + Once（第一个错误）+ cancel + 信号量。</li>
+  <li><b>标准写法：</b><code>g, ctx := errgroup.WithContext(ctx)</code>；<code>g.SetLimit(n)</code>；结果写入 <code>results[i]</code>；<code>if err := g.Wait(); err != nil</code>。</li>
+  <li><b>三条纪律：</b>子任务一定要用派生 ctx；自己 recover panic；Wait 之后不再使用派生 ctx。</li>
+  <li><b>两种语义：</b>fail-fast（返回 err）和 best-effort（返回 nil + errs[i] + errors.Join）。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

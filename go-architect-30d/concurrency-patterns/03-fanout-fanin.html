@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>03 Fan-out / Fan-in 扇出扇入 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">PATTERN 03 · FAN-OUT / FAN-IN</div>
+  <h1>Fan-out / Fan-in：分开干，合起来交</h1>
+  <p><b>Fan-out（扇出）</b>：一份输入分给多个 worker 并行处理；<b>Fan-in（扇入）</b>：把多个 channel 的结果合并成一个 channel。它通常用在两个地方：<b>① 流水线里的瓶颈段</b>（只给最慢的那一段加并发）；<b>② 多数据源聚合</b>（同时从 N 个地方取数据，再合并）。</p>
+  <div class="meta"><span class="chip c">chan</span><span class="chip c">sync.WaitGroup</span><span class="chip">批量并行计算 · 多数据源聚合</span></div>
+</header>
+
+<h2 id="model"><span class="sn">3.1</span>对象建模：Dispatcher、Worker 和 Merger</h2>
+<p class="lead">比喻成<b>快递分拣中心</b>：一个入口（Dispatcher 把包裹分到多条分拣线）→ N 条分拣线并行工作 → 一个出口（Merger 把所有分拣线的出口汇成一个）。</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">Fan-out<small>一个 channel → 多个消费者</small></div>
+  <div><span class="lb">形态 A：竞争消费（最常见）</span><br>N 个 worker 同时 <code>range</code> 同一个 in<br><i>谁空闲谁取，天然负载均衡，Go 运行时保证每个元素只被一个 worker 取到</i></div>
+  <div><span class="lb">形态 B：按 key 分区（Sharding）</span><br>Dispatcher 计算 <code>hash(key) % N</code>，发到 ins[i]<br><i>同一个 key 永远进同一个 worker → 同一个 key 内部保序、无需加锁</i></div>
+  <div class="inv">不变式：Fan-out 不改变 in 的所有权——in 仍然只由上游关闭</div>
+</div>
+<div class="uml">
+  <div class="nm">Merger（Fan-in）<small>多个 channel → 一个 channel</small></div>
+  <div><span class="lb">STATE</span><br>- out chan T&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// Merger 拥有</i><br>- wg&nbsp;&nbsp;WaitGroup <i>// 每个输入一个转发 goroutine</i></div>
+  <div><span class="lb">BEHAVIOR</span><br>每个输入 c：go { for v := range c { out &lt;- v }; wg.Done() }<br>go { wg.Wait(); close(out) }</div>
+  <div class="inv">不变式：所有输入都结束之后才 close(out)；out 有多个写方，必须由协调者统一关闭</div>
+</div>
+</div>
+
+<div class="note note--oop"><div class="h">面向对象视角</div>
+<p>Merger 就是一个<b>适配器（Adapter）</b>：把"N 个 channel"这个接口转换成"1 个 channel"，下游完全不需要知道上游到底有几路。Dispatcher 则是<b>策略模式（Strategy）</b>：用轮询、哈希还是竞争消费，是可以替换的分配策略。</p>
+<p>Fan-out + Fan-in 合在一起，对外看起来仍然是一个"Stage"（<code>&lt;-chan A → &lt;-chan B</code>）。所以它可以<b>无缝替换</b>流水线中的任意一段——这就是"面向接口编程"带来的好处。</p>
+</div>
+
+<pre class="diagram">
+                         ┌──▶ worker-1 ──c1──┐
+  in &lt;-chan A ──(竞争消费)─┼──▶ worker-2 ──c2──┼──▶ Merge(c1,c2,c3) ──▶ out &lt;-chan B
+                         └──▶ worker-3 ──c3──┘
+                         └──────────── 对外仍然是一个 Stage ───────────┘
+
+  等价的简化写法：N 个 worker 都写同一个 out，用 wg 等它们都退出后 close(out)
+  （省掉 Merge 这一层；当 N 个 worker 是同一种逻辑时更常用）
+</pre>
+
+<h2 id="design"><span class="sn">3.2</span>架构设计</h2>
+<table class="tbl">
+  <tr><th>问题</th><th>决策</th></tr>
+  <tr><td>Q1 扇出数 N</td><td>只给瓶颈段扇出。比如解析 1ms、调用 API 50ms、写库 2ms，就只给 API 那段扇出，N ≈ 50 / 2 = 25 左右就能和写库速度匹配（再受下游配额约束）。</td></tr>
+  <tr><td>Q2 分配策略</td><td><b>竞争消费</b>：任务互相独立时使用，负载均衡最好。<b>哈希分区</b>：需要"同一个 key 有序处理"或者"每个 worker 维护本地状态"时使用（比如同一个账户的流水必须按顺序记账）。</td></tr>
+  <tr><td>Q3 合并顺序</td><td>Merge 之后<b>乱序</b>。要求有序时：带序号，用预分配切片收集；或者在下游用最小堆/map 按序号重排。</td></tr>
+  <tr><td>Q4 取消</td><td>转发 goroutine 的 <code>out &lt;- v</code> 也要和 ctx 一起 select，否则下游一停，N 个转发 goroutine 就全部泄漏。</td></tr>
+  <tr><td>Q5 部分失败</td><td>多数据源聚合时，经常是"<b>某个数据源失败也能返回结果</b>"（降级），所以 Fan-in 通常传 <code>Result{Source, Val, Err}</code>，由调用方决定。</td></tr>
+  <tr><td>Q6 热点倾斜</td><td>哈希分区时，如果某一个 key 特别热，它所在的 worker 会成为瓶颈。可以改用一致性哈希或者给热点 key 加随机后缀，并且要监控每个分区的队列长度。</td></tr>
+</table>
+
+<h2 id="code"><span class="sn">3.3</span>代码实现</h2>
+
+<h3>① 通用 Merge（泛型 + 可取消）</h3>
+<script type="text/x-go" data-title="p03/merge/main.go" data-file="p03/merge/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// Merge：把任意多个 channel 合并成一个。可变参数 + 泛型 = 通用适配器
+func Merge[T any](ctx context.Context, cs ...<-chan T) <-chan T {
+	out := make(chan T)
+	var wg sync.WaitGroup
+	wg.Add(len(cs))
+	for _, c := range cs {
+		go func(c <-chan T) { // 💡 每个输入一个转发 goroutine
+			defer wg.Done()
+			for v := range c {
+				select {
+				case out <- v:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}(c)
+	}
+	go func() {
+		wg.Wait() // 所有转发者都结束了
+		close(out)
+	}()
+	return out
+}
+
+// 一个模拟的数据源：每隔 d 产生一个值
+func source(ctx context.Context, name string, n int, d time.Duration) <-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for i := range n {
+			time.Sleep(d)
+			select {
+			case out <- fmt.Sprintf("%s-%d", name, i):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := source(ctx, "mysql", 3, 10*time.Millisecond)
+	b := source(ctx, "redis", 3, 15*time.Millisecond)
+	c := source(ctx, "es", 2, 20*time.Millisecond)
+	cnt := 0
+	for v := range Merge(ctx, a, b, c) {
+		fmt.Println(v)
+		cnt++
+	}
+	fmt.Println("total:", cnt) // 8
+}
+</script>
+
+<h3>② 用 Fan-out 替换流水线里的瓶颈段（ParallelMap）</h3>
+<p>这是生产中最常用的写法：对外的签名和普通 Map Stage 一样，内部开 N 个 worker 竞争消费，共同写一个 out。</p>
+<script type="text/x-go" data-title="p03/pmap/main.go" data-file="p03/pmap/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// ParallelMap：签名和 Map 一样，可以直接替换流水线中的某一段
+func ParallelMap[A, B any](ctx context.Context, in <-chan A, n int, f func(context.Context, A) B) <-chan B {
+	out := make(chan B)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for range n {
+		go func() {
+			defer wg.Done()
+			for v := range in { // 💡 n 个 goroutine range 同一个 channel = 竞争消费
+				select {
+				case out <- f(ctx, v):
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	go func() { wg.Wait(); close(out) }()
+	return out
+}
+
+func main() {
+	ctx := context.Background()
+	in := make(chan int)
+	go func() {
+		defer close(in)
+		for i := 1; i <= 20; i++ {
+			in <- i
+		}
+	}()
+	start := time.Now()
+	sum := 0
+	slowAPI := func(ctx context.Context, x int) int { time.Sleep(50 * time.Millisecond); return x * 10 }
+	for v := range ParallelMap(ctx, in, 10, slowAPI) {
+		sum += v
+	}
+	// 串行需要 20×50ms = 1s；10 路并行约 100ms
+	fmt.Println("sum:", sum, "fast:", time.Since(start) < 300*time.Millisecond)
+}
+</script>
+
+<h3>③ 按 key 分区的 Fan-out（Sharded）</h3>
+<script type="text/x-go" data-title="p03/shard/main.go —— 同一个账户的流水严格按顺序处理" data-file="p03/shard/main.go">
+package main
+
+import (
+	"fmt"
+	"hash/fnv"
+	"sync"
+)
+
+type Entry struct {
+	Account string
+	Seq     int
+	Delta   int
+}
+
+func shardOf(key string, n int) int {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	return int(h.Sum32() % uint32(n))
+}
+
+func main() {
+	const N = 4
+	ins := make([]chan Entry, N)
+	balances := make([]map[string]int, N) // 💡 每个分区一个 map，只被自己的 worker 访问 → 无需加锁
+	var wg sync.WaitGroup
+	for i := range N {
+		ins[i] = make(chan Entry, 16)
+		balances[i] = map[string]int{}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			last := map[string]int{}
+			for e := range ins[i] {
+				if e.Seq <= last[e.Account] {
+					panic("乱序！") // 同一个分区内是 FIFO，不会发生
+				}
+				last[e.Account] = e.Seq
+				balances[i][e.Account] += e.Delta
+			}
+		}(i)
+	}
+
+	// Dispatcher：按账户哈希分发
+	accts := []string{"alice", "bob", "carol", "dave", "eve"}
+	for seq := 1; seq <= 100; seq++ {
+		a := accts[seq%len(accts)]
+		ins[shardOf(a, N)] <- Entry{Account: a, Seq: seq, Delta: seq}
+	}
+	for _, c := range ins {
+		close(c) // Dispatcher 是所有 ins 的唯一写方
+	}
+	wg.Wait()
+
+	total := 0
+	for _, m := range balances {
+		for _, v := range m {
+			total += v
+		}
+	}
+	fmt.Println("total:", total) // 1+2+...+100 = 5050
+}
+</script>
+
+<div class="note note--pit"><div class="h">易错点</div>
+<ol>
+  <li><b>Merge 里在 for 循环中直接 <code>go func(){ for v := range c ... }()</code></b>：Go 1.22 之后循环变量每次迭代都是新的，这样写是对的；但在老版本 Go 中，所有 goroutine 会共享同一个 c。为了可读性和兼容性，把 c 作为参数传进去更稳妥。</li>
+  <li><b>Merger 的 <code>wg.Add(len(cs))</code> 写到 goroutine 里面</b>：和 Worker Pool 是同一个坑。</li>
+  <li><b>竞争消费 + 期望有序</b>：N 个 worker range 同一个 channel，输出顺序一定是乱的。需要顺序时要么分区，要么带序号重排。</li>
+  <li><b>按 key 分区时用 <code>rand</code> 或者轮询</b>：那就不是分区了，同一个 key 会被分到不同的 worker，顺序和本地状态都会出问题。</li>
+</ol>
+</div>
+
+<h2 id="quiz"><span class="sn">3.4</span>业务填空题</h2>
+
+<!-- ======================= Q1 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q1</span><span class="qt">搜索：多数据源聚合（MySQL + ES + 推荐服务），部分失败可降级</span><span class="lv">难度 ★★☆</span></div>
+  <p class="biz"><b>业务背景：</b>搜索页同时查 3 个数据源，合并结果。<b>推荐服务挂了不影响搜索</b>，只是没有推荐结果，但需要记录哪个数据源失败了。整体超时 100ms，超过就用已经拿到的结果。</p>
+  <script type="text/x-go" data-title="p03/q1/main.go" data-file="p03/q1/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+type SourceResult struct {
+	Source string
+	Items  []string
+	Err    error // 💡 错误也作为数据传递，由调用方决定怎么降级
+}
+
+type Fetcher func(ctx context.Context, kw string) ([]string, error)
+
+func fanOut(ctx context.Context, kw string, fs map[string]Fetcher) <-chan SourceResult {
+	out := make(chan SourceResult, ⟦len(fs)⟧) // 💡 缓冲 = 发送方的数量，保证发送永远不会阻塞
+	var wg sync.WaitGroup
+	for name, f := range fs {
+		⟦wg.Add(1)⟧
+		go func() {
+			⟦defer wg.Done()⟧
+			items, err := f(ctx, kw)
+			out <- SourceResult{Source: ⟦name⟧, Items: items, Err: err}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		⟦close(out)⟧
+	}()
+	return out
+}
+
+func Search(ctx context.Context, kw string, fs map[string]Fetcher) ([]string, []string) {
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	⟦defer cancel()⟧
+
+	var items, failed []string
+	for r := ⟦range fanOut(ctx, kw, fs)⟧ { // Fan-in：在一个循环里汇总
+		if ⟦r.Err != nil⟧ {
+			failed = append(failed, r.Source) // 降级：记录下来，继续处理其他数据源
+			continue
+		}
+		items = append(items, r.Items...)
+	}
+	sort.Strings(failed)
+	return items, failed
+}
+
+func mk(d time.Duration, items []string, err error) Fetcher {
+	return func(ctx context.Context, kw string) ([]string, error) {
+		select {
+		case <-time.After(d):
+			return items, err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func main() {
+	fs := map[string]Fetcher{
+		"mysql": mk(10*time.Millisecond, []string{"iPhone 16"}, nil),
+		"es":    mk(30*time.Millisecond, []string{"iPhone 16 Pro", "iPhone 壳"}, nil),
+		"rec":   mk(5*time.Millisecond, nil, errors.New("rec: 503")),
+		"slow":  mk(500*time.Millisecond, []string{"永远等不到"}, nil),
+	}
+	start := time.Now()
+	items, failed := Search(context.Background(), "iphone", fs)
+	fmt.Println("items:", len(items), "failed:", failed, "≤150ms:", time.Since(start) < 150*time.Millisecond)
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>len(fs)</code>：缓冲区大小等于发送方的数量，<b>所有发送都不会阻塞</b>。这样即使调用方中途不读了，goroutine 也能退出，不会泄漏。这是"一次性 Fan-out"最简单的防泄漏技巧。</li>
+      <li><span class="bn">②③</span><code>wg.Add(1)</code> / <code>defer wg.Done()</code>。</li>
+      <li><span class="bn">④</span><code>name</code>：Go 1.22 起循环变量按迭代创建，闭包直接使用是安全的。</li>
+      <li><span class="bn">⑤</span><code>close(out)</code>：由协调者在所有发送方结束后关闭。</li>
+      <li><span class="bn">⑥</span><code>defer cancel()</code>：WithTimeout 也必须 cancel，否则定时器要等到超时才释放。</li>
+      <li><span class="bn">⑦</span><code>range fanOut(ctx, kw, fs)</code>：Fan-in 端。</li>
+      <li><span class="bn">⑧</span><code>r.Err != nil</code>：超时的 slow 也会走到这里（返回 <code>context.DeadlineExceeded</code>），所以 failed 是 <code>[rec slow]</code>。</li>
+    </ol>
+    <p><b>关键：</b>为什么能在 100ms 左右返回？因为每个 Fetcher 都尊重 ctx。<b>Fan-in 的等待时长 = 最慢那个数据源的时长</b>，所以每个数据源都必须有超时，否则一个慢数据源就会拖慢整个接口。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q2 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q2</span><span class="qt">图片服务：批量生成缩略图，结果顺序与输入一致</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>业务背景：</b>商品发布时上传 9 张图，需要并行生成缩略图（CPU 密集），返回的 URL 列表<b>顺序要和上传顺序一致</b>（第 1 张是主图）。用"竞争消费 Fan-out + 带序号 Fan-in"的方式实现，worker 数取 CPU 核数。</p>
+  <script type="text/x-go" data-title="p03/q2/main.go" data-file="p03/q2/main.go">
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+)
+
+type task struct {
+	seq int
+	src string
+}
+
+type done struct {
+	seq int
+	url string
+}
+
+func thumbnail(src string) string { // 模拟 CPU 密集的缩放
+	x := 0
+	for i := range 200000 {
+		x += i % 7
+	}
+	_ = x
+	return strings.Replace(src, ".jpg", "_200x200.jpg", 1)
+}
+
+func Thumbnails(srcs []string) []string {
+	n := ⟦runtime.GOMAXPROCS(0)⟧ // 💡 CPU 密集型：并发数 = 可用的 P 数量
+	tasks := make(chan task)
+	results := make(chan done)
+
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for range n {
+		go func() {
+			defer wg.Done()
+			for t := range ⟦tasks⟧ { // Fan-out：竞争消费
+				results <- done{seq: ⟦t.seq⟧, url: thumbnail(t.src)}
+			}
+		}()
+	}
+
+	go func() {
+		defer ⟦close(tasks)⟧
+		for i, s := range srcs {
+			tasks <- task{seq: i, src: s}
+		}
+	}()
+
+	go func() {
+		⟦wg.Wait()⟧
+		close(results)
+	}()
+
+	out := ⟦make([]string, len(srcs))⟧
+	for r := range results { // Fan-in：按序号放回原位置
+		out[⟦r.seq⟧] = r.url
+	}
+	return out
+}
+
+func main() {
+	srcs := make([]string, 9)
+	for i := range srcs {
+		srcs[i] = fmt.Sprintf("img%d.jpg", i)
+	}
+	out := Thumbnails(srcs)
+	fmt.Println(out[0], out[8], len(out))
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>runtime.GOMAXPROCS(0)</code>：传 0 表示只查询不修改。CPU 密集型任务的 goroutine 数超过 P 的数量没有好处，只会增加调度开销。（<code>runtime.NumCPU()</code> 也能接受，但在容器里 GOMAXPROCS 更准确，Go 1.25 起它会自动识别 cgroup 的 CPU 限制。）</li>
+      <li><span class="bn">②</span><code>tasks</code>：多个 worker range 同一个 channel。</li>
+      <li><span class="bn">③</span><code>t.seq</code>：把序号原样带到结果里。</li>
+      <li><span class="bn">④</span><code>close(tasks)</code>：发送方关闭。</li>
+      <li><span class="bn">⑤</span><code>wg.Wait()</code>：结果 channel 有多个写方，由协调者关闭。</li>
+      <li><span class="bn">⑥⑦</span><code>make([]string, len(srcs))</code> / <code>r.seq</code>：这里只有主 goroutine 写 out，和第 01 章 Q3（各个 worker 直接写切片）是两种等价的方案。</li>
+    </ol>
+    <p><b>两种保序方案对比：</b>"worker 直接写 out[idx]"更短，但要求调用方等所有 worker 完成之后才能读；"results channel + 主 goroutine 写入"多一层 channel，但可以边收边做别的事情（比如统计进度、提前失败退出）。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q3 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q3</span><span class="qt">支付：账户流水按账户分区并行记账（同一账户严格有序）</span><span class="lv">难度 ★★★★ · Sharded Fan-out</span></div>
+  <p class="biz"><b>业务背景：</b>记账服务从 MQ 收到流水事件，要并行处理来提升吞吐量，但<b>同一个账户的流水必须严格按到达顺序处理</b>（先扣款后退款，顺序反了余额就可能变成负数）。方案：按 <code>accountID % N</code> 分到 N 个分区，每个分区一个 worker；每个分区维护自己的余额表，<b>不需要锁</b>。所有分区处理完后汇总结果。</p>
+  <script type="text/x-go" data-title="p03/q3/main.go" data-file="p03/q3/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+)
+
+type Txn struct {
+	AccountID int
+	Amount    int64
+}
+
+type Ledger struct {
+	parts []chan Txn
+	books []map[int]int64 // 💡 每个分区独占一个 map，只被自己的 worker 读写
+	wg    sync.WaitGroup
+}
+
+func NewLedger(ctx context.Context, n, buf int) *Ledger {
+	l := &Ledger{
+		parts: make([]chan Txn, n),
+		books: make([]map[int]int64, n),
+	}
+	for i := range n {
+		l.parts[i] = make(chan Txn, buf)
+		l.books[i] = make(map[int]int64)
+		l.wg.Add(1)
+		go l.worker(ctx, ⟦i⟧)
+	}
+	return l
+}
+
+func (l *Ledger) worker(ctx context.Context, i int) {
+	defer l.wg.Done()
+	book := l.books[i]
+	for {
+		select {
+		case t, ok := ⟦<-l.parts[i]⟧:
+			if !ok {
+				return
+			}
+			⟦book[t.AccountID] += t.Amount⟧ // ⚠ 这里不加锁是安全的：这个 map 只有当前 goroutine 访问
+		case ⟦<-ctx.Done()⟧:
+			return
+		}
+	}
+}
+
+// Dispatch：同一个账户永远进入同一个分区 → 分区内部 FIFO → 同一个账户有序
+func (l *Ledger) Dispatch(t Txn) {
+	idx := ⟦t.AccountID % len(l.parts)⟧ // ⚠ 不能用随机数或轮询，那样同一个账户会进入不同的分区
+	l.parts[idx] <- t
+}
+
+// Close：停止分发并等待所有分区处理完，返回汇总余额
+func (l *Ledger) Close() map[int]int64 {
+	for _, p := range l.parts {
+		⟦close(p)⟧ // 💡 Dispatcher（Ledger 自己）是所有分区 channel 的唯一写方
+	}
+	⟦l.wg.Wait()⟧ // 💡 Wait 之后，读各个分区的 map 才是安全的（happens-before）
+	all := make(map[int]int64)
+	for _, b := range l.books {
+		for acct, bal := range b {
+			all[acct] = bal // 💡 分区之间不会有重复的账户，直接赋值即可
+		}
+	}
+	return all
+}
+
+func main() {
+	l := NewLedger(context.Background(), 4, 64)
+	for i := range 1000 {
+		acct := i % 10
+		l.Dispatch(Txn{AccountID: acct, Amount: 100})
+		l.Dispatch(Txn{AccountID: acct, Amount: -30})
+	}
+	all := l.Close()
+	fmt.Println("账户数:", len(all), "acct-3 余额:", all[3]) // 10, 100 次 × 70 = 7000
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>i</code>：把分区编号传给 worker。</li>
+      <li><span class="bn">②</span><code>&lt;-l.parts[i]</code>：用 select 接收，同时监听 ctx。</li>
+      <li><span class="bn">③</span><code>book[t.AccountID] += t.Amount</code>：<b>"用分区代替加锁"</b>的核心思想——让状态只属于一个 goroutine（这也是 Go 那句名言 "Don't communicate by sharing memory; share memory by communicating" 的体现）。</li>
+      <li><span class="bn">④</span><code>&lt;-ctx.Done()</code>：允许外部强制停止。</li>
+      <li><span class="bn">⑤</span><code>t.AccountID % len(l.parts)</code>：确定性的分区函数。字符串 key 用 fnv 哈希（见上面的示例）。</li>
+      <li><span class="bn">⑥</span><code>close(p)</code>：分发者关闭。注意 Dispatch 本身<b>不是并发安全的</b>：如果多个 goroutine 同时调用 Dispatch，它们之间的顺序本身就不确定。生产中通常由单个 MQ 消费者 goroutine 调用 Dispatch，或者 MQ 本身已经按 key 分好了区（Kafka 按 key 分 partition 就是这个思路）。</li>
+      <li><span class="bn">⑦</span><code>l.wg.Wait()</code>：Wait 返回后读取 books 是安全的。</li>
+    </ol>
+    <p><b>架构联系：</b>Kafka 的 partition、Redis Cluster 的 slot、数据库分库分表，本质上都是"按 key 分区 → 分区内串行 → 分区间并行"。理解了这一道题，你就理解了大多数分布式系统扩展吞吐量的方法。</p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">3.5</span>本章要点</h2>
+<ul>
+  <li><b>Fan-out 两种形态：</b>竞争消费（负载均衡、无序）和按 key 分区（同 key 有序、状态无锁）。</li>
+  <li><b>Fan-in 的不变式：</b>所有输入都结束后再 <code>close(out)</code>，由 wg 协调者负责。</li>
+  <li><b>一次性扇出防泄漏：</b>结果 channel 的缓冲区 = 发送方的数量。</li>
+  <li><b>保序：</b>带序号写回预分配的切片。</li>
+  <li><b>Fan-out + Fan-in 对外是一个 Stage</b>，可以直接替换流水线中的瓶颈段。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>06 Singleflight 合并请求 · Go 并发 7 大模式</title>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<main>
+
+<header class="hero">
+  <div class="kicker">PATTERN 06 · SINGLEFLIGHT</div>
+  <h1>Singleflight：同一时刻同一个 key 只查一次</h1>
+  <p>同一时刻，同一个 key 的请求<b>只执行一次</b>，其余请求等待并共享这一次的结果。典型场景：热点商品的缓存刚过期，瞬间来了 1 万个请求同时未命中缓存——没有 singleflight，就是 1 万次 DB 查询（<b>缓存击穿</b>）；有了 singleflight，只有 1 次。</p>
+  <div class="meta"><span class="chip c">singleflight.Group.Do</span><span class="chip c">DoChan</span><span class="chip c">Forget</span><span class="chip">防缓存击穿 · 合并重复查询 · 热点 key 保护</span></div>
+</header>
+
+<h2 id="model"><span class="sn">6.1</span>对象建模：Leader 和 Followers</h2>
+<p class="lead">比喻成<b>办公室订外卖</b>：第一个想点奶茶的人（Leader）去下单，后来的人发现"已经有人在点了"，就排在他后面等（Followers），奶茶到了大家一起拿。<b>奶茶到了之后</b>再来的人，就要重新下单（singleflight 不是缓存）。</p>
+
+<div class="grid2">
+<div class="uml">
+  <div class="nm">Group<small>登记处：key → 进行中的调用</small></div>
+  <div><span class="lb">STATE</span><br>- mu&nbsp;sync.Mutex<br>- m&nbsp;&nbsp;map[string]*call&nbsp;&nbsp;<i>// 只保存"进行中"的调用</i></div>
+  <div><span class="lb">BEHAVIOR</span><br>+ Do(key, fn) (v, err, shared)<br>+ DoChan(key, fn) &lt;-chan Result<br>+ Forget(key)&nbsp;&nbsp;<i>// 让下一个请求重新执行</i></div>
+  <div class="inv">不变式：同一个 key 同一时刻最多只有一个 call 在进行；fn 返回后立即从 m 中删除</div>
+</div>
+<div class="uml">
+  <div class="nm">call<small>一次进行中的调用</small></div>
+  <div><span class="lb">STATE</span><br>- wg&nbsp;&nbsp;&nbsp;sync.WaitGroup <i>// Followers 在这里等</i><br>- val&nbsp;&nbsp;any<br>- err&nbsp;&nbsp;error<br>- dups int&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>// 有多少个 Follower</i></div>
+  <div><span class="lb">角色</span><br><b>Leader</b>：创建 call，执行 fn，wg.Done()<br><b>Follower</b>：找到 call，dups++，wg.Wait()</div>
+  <div class="inv">不变式：val/err 在 wg.Done() 之前写入，Follower 在 wg.Wait() 之后读取（happens-before）</div>
+</div>
+</div>
+
+<pre class="diagram">
+  t0  req-1 ─▶ m["sku:1"] 不存在 → 创建 call，成为 Leader ──▶ 执行 fn() 查 DB ━━━━━━━━━━━┓
+  t1  req-2 ─▶ m["sku:1"] 存在 → dups++，wg.Wait() ············································┃
+  t2  req-3 ─▶ m["sku:1"] 存在 → dups++，wg.Wait() ············································┃
+  t3                                                       fn 返回 → 写入 val/err → wg.Done() ┛
+                                                           delete(m, "sku:1")
+      req-1、req-2、req-3 都拿到同一个 val（req-2/3 的 shared = true）
+  t4  req-4 ─▶ m["sku:1"] 已被删除 → 成为新的 Leader，重新执行 fn  ← ⚠ 它不是缓存
+</pre>
+
+<div class="note note--oop"><div class="h">面向对象视角</div>
+<p>Group 是一个<b>注册表（Registry）+ 代理（Proxy）</b>：调用方不直接调用 fn，而是通过 Group 代理调用，由代理决定"真正执行"还是"搭便车"。调用方完全感知不到这层合并，这就是代理模式的透明性。</p>
+<p><b>对象的生命周期很短：</b>call 对象只在 fn 执行期间存在。这是 singleflight 和缓存的本质区别——缓存按时间保存结果，singleflight 只合并<b>同一时间段</b>内的请求。所以它们是<b>互补</b>的：缓存挡住大部分请求，singleflight 挡住缓存未命中那一刻的并发请求。</p>
+</div>
+
+<h2 id="design"><span class="sn">6.2</span>架构设计：生产中的 5 个关键决策</h2>
+<table class="tbl">
+  <tr><th>问题</th><th>风险</th><th>决策</th></tr>
+  <tr><td>key 怎么设计</td><td>key 不完整 → 不同租户/语言/参数的请求被合并，<b>返回了别人的数据</b>（严重事故）</td><td>key 必须包含<b>所有影响结果的参数</b>：<code>"product:{tenant}:{id}:{lang}"</code></td></tr>
+  <tr><td>Leader 的 ctx 被取消</td><td>Leader 的用户关闭了页面 → fn 用的是 Leader 的 ctx → 查询被取消 → <b>所有 Follower 都拿到 context canceled</b></td><td>fn 内部使用 <code>context.WithoutCancel(ctx)</code>（Go 1.21+）再加上独立的超时，和任何一个调用方解耦</td></tr>
+  <tr><td>每个调用方有自己的超时</td><td><code>Do</code> 会一直阻塞到 fn 返回，Follower 无法提前退出</td><td>用 <code>DoChan</code> + <code>select { case r := &lt;-ch: case &lt;-ctx.Done(): }</code></td></tr>
+  <tr><td>错误也会被共享</td><td>DB 偶尔抖动一下，这一瞬间所有请求都失败</td><td>可以接受（避免重试风暴）；或者在出错时调用 <code>Forget</code>，让后面的请求可以立刻重试</td></tr>
+  <tr><td>共享的是同一个对象</td><td>返回指针/切片/map 时，一个调用方修改了它，其他调用方看到的数据也变了（数据竞争）</td><td>返回值当作<b>只读</b>；需要修改时先深拷贝</td></tr>
+</table>
+
+<div class="note note--arch"><div class="h">缓存防护的完整方案（架构师需要知道的全貌）</div>
+<p><b>缓存穿透</b>（查询不存在的数据）→ 缓存空值 / 布隆过滤器。<b>缓存击穿</b>（热点 key 过期）→ <b>singleflight</b> / 逻辑过期。<b>缓存雪崩</b>（大量 key 同时过期）→ 过期时间加随机抖动。</p>
+<p>singleflight 是<b>单进程</b>内的合并。部署 50 个实例时，最多还是会有 50 次 DB 查询。这个数量通常可以接受；如果不能接受，就需要分布式锁（Redis SETNX）或者"逻辑过期 + 异步刷新"。</p>
+</div>
+
+<h2 id="code"><span class="sn">6.3</span>代码实现</h2>
+
+<h3>① 手写 Singleflight（约 40 行）</h3>
+<script type="text/x-go" data-title="p06/mini/main.go" data-file="p06/mini/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type call struct {
+	wg   sync.WaitGroup
+	val  any
+	err  error
+	dups int
+}
+
+type Group struct {
+	mu sync.Mutex
+	m  map[string]*call // 懒初始化：零值 Group 就能直接用
+}
+
+func (g *Group) Do(key string, fn func() (any, error)) (v any, err error, shared bool) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[string]*call)
+	}
+	if c, ok := g.m[key]; ok { // 已经有人在执行：成为 Follower
+		c.dups++
+		g.mu.Unlock() // ⚠ 必须先解锁再 Wait，否则 Leader 无法拿锁删除 key → 死锁
+		c.wg.Wait()
+		return c.val, c.err, true
+	}
+	c := new(call) // 成为 Leader
+	c.wg.Add(1)
+	g.m[key] = c
+	g.mu.Unlock() // 💡 执行 fn 时不持有锁，不同 key 之间互不阻塞
+
+	c.val, c.err = fn()
+	c.wg.Done() // 唤醒所有 Follower
+
+	g.mu.Lock()
+	delete(g.m, key) // 调用结束就删除：下一个请求会重新执行
+	g.mu.Unlock()
+	return c.val, c.err, c.dups > 0
+}
+
+func main() {
+	var g Group
+	var dbHits atomic.Int32
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			g.Do("sku:1", func() (any, error) {
+				dbHits.Add(1)
+				time.Sleep(50 * time.Millisecond)
+				return "iPhone 16", nil
+			})
+		}()
+	}
+	wg.Wait()
+	fmt.Println("100 个并发请求，DB 实际查询次数:", dbHits.Load())
+}
+</script>
+
+<div class="note note--why"><div class="h">为什么官方实现还要多做几件事</div>
+<p>官方的 <code>x/sync/singleflight</code> 比上面的实现多了：① <b>panic 处理</b>：fn panic 时，会把 panic 传递给所有等待者，而不是让 Follower 永远阻塞；② <b>runtime.Goexit 处理</b>；③ <b>DoChan</b>：用 channel 通知，支持 select；④ <b>Forget</b>。生产中直接用官方库，手写只是为了理解原理。</p>
+</div>
+
+<h3>② 生产版：防击穿的缓存加载器（Cache-Aside + Singleflight + DoChan）</h3>
+<script type="text/x-go" data-title="p06/loader/main.go" data-file="p06/loader/main.go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+)
+
+type Product struct {
+	ID    int
+	Name  string
+	Price int64
+}
+
+type Loader struct {
+	sf    singleflight.Group
+	mu    sync.RWMutex
+	cache map[string]*Product // 简化版的本地缓存（生产中是 Redis + 过期时间）
+	db    func(ctx context.Context, id int) (*Product, error)
+}
+
+func (l *Loader) Get(ctx context.Context, id int) (*Product, error) {
+	key := fmt.Sprintf("product:%d", id)
+
+	l.mu.RLock()
+	p, ok := l.cache[key]
+	l.mu.RUnlock()
+	if ok {
+		return p, nil // 1. 缓存命中
+	}
+
+	// 2. 缓存未命中：同一个 key 只有一个请求会去查 DB
+	ch := l.sf.DoChan(key, func() (any, error) {
+		// 💡 和调用方的 ctx 解耦：Leader 的请求取消了，不应该影响其他等待者
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		p, err := l.db(dbCtx, id)
+		if err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		l.cache[key] = p // 回填缓存
+		l.mu.Unlock()
+		return p, nil
+	})
+
+	// 3. 每个调用方都有自己的超时
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*Product), nil
+	case <-ctx.Done():
+		return nil, ctx.Err() // 我不等了，但其他人照样能拿到结果
+	}
+}
+
+func main() {
+	var hits atomic.Int32
+	l := &Loader{
+		cache: map[string]*Product{},
+		db: func(ctx context.Context, id int) (*Product, error) {
+			hits.Add(1)
+			select {
+			case <-time.After(40 * time.Millisecond):
+				return &Product{ID: id, Name: "iPhone 16", Price: 599900}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+
+	var wg sync.WaitGroup
+	var ok, timeout atomic.Int32
+	for i := range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d := 200 * time.Millisecond
+			if i%10 == 0 {
+				d = 10 * time.Millisecond // 一部分调用方很急，10ms 就放弃
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), d)
+			defer cancel()
+			if _, err := l.Get(ctx, 1); err != nil {
+				timeout.Add(1)
+			} else {
+				ok.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println("DB 查询次数:", hits.Load(), "成功:", ok.Load(), "提前放弃:", timeout.Load())
+	_, _ = l.Get(context.Background(), 1)
+	fmt.Println("再次查询（缓存命中），DB 查询次数仍为:", hits.Load())
+}
+</script>
+
+<div class="note note--pit"><div class="h">易错点</div>
+<ol>
+  <li><b>手写版里 Follower 持有锁时调用 Wait</b>：死锁。</li>
+  <li><b>fn 直接使用调用方的 ctx</b>：Leader 一取消，所有人都失败。用 <code>context.WithoutCancel</code> + 独立超时。</li>
+  <li><b>把 singleflight 当缓存</b>：它只合并同一时间段内的请求，结果不会被保存。</li>
+  <li><b>key 漏了参数</b>：串数据。</li>
+  <li><b>修改共享的返回值</b>：比如 <code>p.Price = discount(p.Price)</code>，所有人看到的价格都被改了。</li>
+  <li><b>fn 永远不返回</b>（下游卡死，又没设超时）：这个 key 的所有请求都会永远阻塞，比不用 singleflight 还糟糕。fn 内部一定要有超时。</li>
+</ol>
+</div>
+
+<h2 id="quiz"><span class="sn">6.4</span>业务填空题</h2>
+
+<!-- ======================= Q1 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q1</span><span class="qt">手写 Singleflight：配置中心的配置拉取</span><span class="lv">难度 ★★★ · 检验你是否真正理解原理</span></div>
+  <p class="biz"><b>业务背景：</b>服务启动时，几百个 goroutine 同时调用 <code>GetConfig("db.yaml")</code>，配置中心只能承受很小的 QPS。不允许引入第三方库，请手写一个泛型 Singleflight。</p>
+  <script type="text/x-go" data-title="p06/q1/main.go" data-file="p06/q1/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type call[V any] struct {
+	⟦wg sync.WaitGroup⟧ // 💡 Follower 在这里等待 Leader 完成
+	val V
+	err error
+}
+
+type Flight[V any] struct {
+	mu sync.Mutex
+	m  map[string]*call[V]
+}
+
+func (f *Flight[V]) Do(key string, fn func() (V, error)) (V, error) {
+	f.mu.Lock()
+	if f.m == nil {
+		f.m = make(map[string]*call[V])
+	}
+	if c, ok := ⟦f.m[key]⟧; ok {
+		⟦f.mu.Unlock()⟧ // ⚠ 先解锁，再等待！
+		⟦c.wg.Wait()⟧
+		return c.val, c.err
+	}
+	c := &call[V]{}
+	⟦c.wg.Add(1)⟧ // ⚠ 必须在放进 map 之前（也就是解锁之前）Add，否则 Follower 可能 Wait 一个计数为 0 的 wg，提前返回空值
+	f.m[key] = c
+	f.mu.Unlock()
+
+	c.val, c.err = ⟦fn()⟧ // 💡 执行时不持有锁
+	⟦c.wg.Done()⟧
+
+	f.mu.Lock()
+	⟦delete(f.m, key)⟧
+	f.mu.Unlock()
+	return c.val, c.err
+}
+
+var pulls atomic.Int32
+
+func fetchFromConfigCenter(name string) (string, error) {
+	pulls.Add(1)
+	time.Sleep(30 * time.Millisecond)
+	return "dsn: mysql://...@" + name, nil
+}
+
+func main() {
+	var f Flight[string]
+	var wg sync.WaitGroup
+	results := make([]string, 300)
+	for i := range 300 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, _ := f.Do("db.yaml", func() (string, error) { return fetchFromConfigCenter("db.yaml") })
+			results[i] = v
+		}()
+	}
+	wg.Wait()
+	fmt.Println("拉取次数:", pulls.Load(), "| 结果一致:", results[0] == results[299] && results[0] != "")
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>wg sync.WaitGroup</code>：用 WaitGroup 作为"一次性门闩"，Leader Done 一次，所有 Follower 一起被唤醒。也可以用 <code>done chan struct{}</code> + <code>close(done)</code>，效果一样（官方的 DoChan 就是基于 channel 实现的）。</li>
+      <li><span class="bn">②</span><code>f.m[key]</code>：查找是否有进行中的调用。</li>
+      <li><span class="bn">③④</span><code>f.mu.Unlock()</code> → <code>c.wg.Wait()</code>：<b>顺序绝对不能反</b>。持有锁等待时，Leader 最后要拿锁删除 key，就会死锁；其他 key 的请求也会全部被卡住。</li>
+      <li><span class="bn">⑤</span><code>c.wg.Add(1)</code>：在锁内、放进 map 之前执行。</li>
+      <li><span class="bn">⑥⑦</span><code>fn()</code> / <code>c.wg.Done()</code>：先写结果，再 Done。WaitGroup 保证 Done 之前的写入对 Wait 返回后的读取可见。</li>
+      <li><span class="bn">⑧</span><code>delete(f.m, key)</code>：调用结束就删除。</li>
+    </ol>
+    <p><b>追问：</b>如果 fn panic 了会怎样？—— <code>c.wg.Done()</code> 不会被执行，所有 Follower 永远阻塞，而且 key 也不会被删除，这个 key 从此"坏掉"了。改进方法：用 <code>defer</code> 来执行 Done 和 delete，并把 panic 转成 err。这就是官方库多出来的那部分代码。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q2 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q2</span><span class="qt">秒杀：热点商品缓存过期时防止击穿（Redis + singleflight）</span><span class="lv">难度 ★★★</span></div>
+  <p class="biz"><b>业务背景：</b>秒杀开始前 1 秒，热门商品的缓存刚好过期，10 万 QPS 同时未命中。要求：同一个商品只查一次 DB；<b>Leader 请求的 ctx 被取消时，不能影响其他人</b>；每个调用方都要有自己的等待超时；DB 出错时，下一个请求要能立刻重试（而不是等这一轮结束）。</p>
+  <script type="text/x-go" data-title="p06/q2/main.go" data-file="p06/q2/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+)
+
+type Item struct {
+	SKU   string
+	Stock int
+}
+
+type Repo struct {
+	sf    ⟦singleflight.Group⟧ // 💡 零值可用，不需要初始化
+	redis sync.Map         // 模拟 Redis
+	dbHit atomic.Int32
+}
+
+func (r *Repo) queryDB(ctx context.Context, tenant, sku string) (*Item, error) {
+	r.dbHit.Add(1)
+	select {
+	case <-time.After(30 * time.Millisecond):
+		return &Item{SKU: sku, Stock: 100}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Repo) Get(ctx context.Context, tenant, sku string) (*Item, error) {
+	key := ⟦"item:" + tenant + ":" + sku⟧ // ⚠ key 必须包含所有影响结果的参数（租户！）
+	if v, ok := r.redis.Load(key); ok {
+		return v.(*Item), nil
+	}
+
+	ch := r.sf.⟦DoChan⟧(key, func() (any, error) {
+		// 💡 Leader 的 ctx 取消不能影响 DB 查询：去掉取消信号，但保留 ctx 里的值（traceID 等）
+		dbCtx, cancel := context.WithTimeout(⟦context.WithoutCancel(ctx)⟧, 500*time.Millisecond)
+		defer cancel()
+		it, err := r.queryDB(dbCtx, tenant, sku)
+		if err != nil {
+			⟦r.sf.Forget(key)⟧ // 💡 失败时 Forget：让后续请求立刻发起新的查询
+			return nil, err
+		}
+		r.redis.Store(key, it)
+		return it, nil
+	})
+
+	select {
+	case res := ⟦<-ch⟧:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(⟦*Item⟧), nil
+	case <-⟦ctx.Done()⟧: // 💡 我不等了，但 DB 查询会继续，结果会回填到缓存
+		return nil, ctx.Err()
+	}
+}
+
+func main() {
+	r := &Repo{}
+	var wg sync.WaitGroup
+	var ok, quit atomic.Int32
+
+	// Leader 的请求很快就被取消了（用户关掉了页面）
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	go func() { time.Sleep(5 * time.Millisecond); cancelLeader() }()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := r.Get(leaderCtx, "t1", "iphone"); errors.Is(err, context.Canceled) {
+			quit.Add(1)
+		}
+	}()
+	time.Sleep(time.Millisecond)
+
+	for range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if _, err := r.Get(ctx, "t1", "iphone"); err == nil {
+				ok.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println("DB 查询:", r.dbHit.Load(), "成功:", ok.Load(), "Leader 放弃:", quit.Load())
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①</span><code>singleflight.Group</code>：零值可用。</li>
+      <li><span class="bn">②</span><code>"item:" + tenant + ":" + sku</code>：漏掉 tenant，A 租户就会看到 B 租户的商品数据。</li>
+      <li><span class="bn">③</span><code>DoChan</code>：返回 <code>&lt;-chan singleflight.Result</code>，可以和 ctx 一起 select。</li>
+      <li><span class="bn">④</span><code>context.WithoutCancel(ctx)</code>：Go 1.21 新增。它保留了 ctx 中的值，但切断了取消信号。<b>这一空是本题的核心</b>：如果直接用 ctx，Leader 在 5ms 时取消，DB 查询失败，200 个 Follower 全部失败。</li>
+      <li><span class="bn">⑤</span><code>r.sf.Forget(key)</code>：清除这个 key 的进行中记录，后来的请求会发起新的调用。（官方实现中，fn 返回后 key 也会被删除；Forget 的作用是在 fn <b>返回之前</b>就让新请求可以重新发起。）</li>
+      <li><span class="bn">⑥⑦</span><code>&lt;-ch</code> / <code>*Item</code>：Val 是 any，需要类型断言。</li>
+      <li><span class="bn">⑧</span><code>ctx.Done()</code>：每个调用方自己的超时。</li>
+    </ol>
+    <p>预期：<code>DB 查询: 1 成功: 200 Leader 放弃: 1</code>。</p>
+  </div></details>
+</div>
+
+<!-- ======================= Q3 ======================= -->
+<div class="quiz">
+  <div class="qh"><span class="qn">Q3</span><span class="qt">鉴权：OAuth access token 的并发刷新</span><span class="lv">难度 ★★★★</span></div>
+  <p class="biz"><b>业务背景：</b>服务调用第三方 API 需要一个 access token，有效期 2 小时。token 过期的那一刻，几十个 goroutine 同时发现过期，如果<b>每个都去刷新</b>，第三方会认为你在滥用接口，而且每次刷新都会让上一个 token 失效（其他 goroutine 刚拿到的 token 立刻就不能用了）。请用 singleflight 保证只刷新一次，并用读写锁保护当前 token。</p>
+  <script type="text/x-go" data-title="p06/q3/main.go" data-file="p06/q3/main.go">
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+)
+
+type Token struct {
+	Value     string
+	ExpiresAt time.Time
+}
+
+type TokenSource struct {
+	mu      ⟦sync.RWMutex⟧ // 💡 读远多于写
+	tok     Token
+	sf      singleflight.Group
+	refresh func() (Token, error)
+}
+
+func (s *TokenSource) Get() (string, error) {
+	s.mu.⟦RLock()⟧
+	t := s.tok
+	s.mu.RUnlock()
+	if ⟦time.Now().Before(t.ExpiresAt)⟧ {
+		return t.Value, nil // 快速路径：token 仍然有效
+	}
+
+	v, err, _ := s.sf.⟦Do⟧("token", func() (any, error) {
+		// 💡 双重检查：可能在我等待的时候，上一轮的 Leader 已经刷新完了
+		s.mu.RLock()
+		cur := s.tok
+		s.mu.RUnlock()
+		if time.Now().Before(cur.ExpiresAt) {
+			return cur, nil
+		}
+		nt, err := s.refresh()
+		if err != nil {
+			return nil, err
+		}
+		s.mu.⟦Lock()⟧
+		s.tok = nt
+		s.mu.⟦Unlock()⟧
+		return ⟦nt⟧, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(⟦Token⟧).Value, nil
+}
+
+func main() {
+	var refreshes atomic.Int32
+	s := &TokenSource{
+		tok: Token{Value: "old", ExpiresAt: time.Now().Add(-time.Second)}, // 已过期
+		refresh: func() (Token, error) {
+			n := refreshes.Add(1)
+			time.Sleep(20 * time.Millisecond) // 调用 OAuth 服务器
+			return Token{Value: fmt.Sprintf("tok-%d", n), ExpiresAt: time.Now().Add(2 * time.Hour)}, nil
+		},
+	}
+
+	var wg sync.WaitGroup
+	got := make([]string, 50)
+	for i := range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i], _ = s.Get()
+		}()
+	}
+	wg.Wait()
+	same := true
+	for _, g := range got {
+		same = same && g == got[0]
+	}
+	fmt.Println("刷新次数:", refreshes.Load(), "所有 goroutine 拿到同一个 token:", same, got[0])
+}
+  </script>
+  <details><summary>答案解析</summary><div class="db">
+    <ol class="expl">
+      <li><span class="bn">①②</span><code>sync.RWMutex</code> / <code>RLock()</code>：每个请求都要读 token，但两小时才写一次，非常适合读写锁（用 <code>atomic.Pointer[Token]</code> 会更快，见第 09 章）。</li>
+      <li><span class="bn">③</span><code>time.Now().Before(t.ExpiresAt)</code>：生产中通常会<b>提前</b>刷新（比如过期前 5 分钟），避免请求正在路上时 token 过期了。</li>
+      <li><span class="bn">④</span><code>Do</code>：同一时刻只有一个刷新调用。</li>
+      <li><span class="bn">⑤⑥</span><code>Lock()</code> / <code>Unlock()</code>：写锁更新 token。</li>
+      <li><span class="bn">⑦⑧</span><code>nt</code> / <code>Token</code>：注意 Do 返回的 Val 是 any，<b>类型断言要和 fn 返回的类型完全一致</b>（返回的是 Token 值，断言 <code>*Token</code> 就会 panic）。</li>
+    </ol>
+    <p><b>双重检查为什么有必要？</b>考虑这种情况：goroutine A 读到过期 → 刷新完成 → key 被删除；goroutine B 在 A 刷新之前就读到了"过期"，但在 A 删除 key 之后才进入 Do → B 成为新的 Leader，<b>又刷新了一次</b>。双重检查可以消除这个窗口期。这和单例模式的 Double-Checked Locking 是同一个思想。</p>
+  </div></details>
+</div>
+
+<h2 id="summary"><span class="sn">6.5</span>本章要点</h2>
+<ul>
+  <li><b>本质：</b><code>map[key]*call</code> + Mutex + WaitGroup；Leader 执行，Follower 等待；调用结束就删除。</li>
+  <li><b>不是缓存，而是缓存的搭档：</b>缓存挡住大部分请求，singleflight 挡住缓存未命中那一刻的并发请求。</li>
+  <li><b>生产四件套：</b>完整的 key；<code>WithoutCancel</code> + 独立超时；DoChan + 每个调用方自己的超时；失败时 Forget。</li>
+  <li><b>返回值是共享的：</b>当作只读，不要修改。</li>
+</ul>
+
+</main>
+<script src="assets/site.js"></script>
+</body>
+</html>
